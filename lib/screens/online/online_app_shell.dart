@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../core/auth/auth_session.dart';
+import '../../core/beast/beast_tracker.dart';
+import '../../core/beast/eternal/eternal_tracker.dart';
 import '../../core/notifications/notification_store.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_text_styles.dart';
@@ -41,7 +43,7 @@ class _OnlineAppShellState
     super.initState();
 
     _currentIndex =
-        widget.initialIndex.clamp(0, 3);
+        widget.initialIndex.clamp(0, 3).toInt();
 
     _pages = [
       const OnlineFeedScreen(),
@@ -49,6 +51,7 @@ class _OnlineAppShellState
       const _ExplorePlaceholder(),
       const ProfileScreen(),
     ];
+    _trackTab(_currentIndex);
   }
 
   void _selectTab(int index) {
@@ -59,12 +62,27 @@ class _OnlineAppShellState
     setState(() {
       _currentIndex = index;
     });
+    _trackTab(index);
+  }
+
+  void _trackTab(int index) {
+    const names = <String>[
+      'OnlineFeedScreen',
+      'NotificationsScreen',
+      'ExploreScreen',
+      'ProfileScreen',
+    ];
+    final safeIndex = index.clamp(0, names.length - 1).toInt();
+    final name = 'OnlineAppShell.${names[safeIndex]}';
+    BeastTracker.instance.screenViewed(name);
+    EternalTracker.instance.screenViewed(name);
   }
 
   Future<void> _openAddQuestion() async {
     final QuestionPack? pack =
         await Navigator.of(context).push<QuestionPack>(
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'AddQuestionScreen'),
         builder: (_) =>
             const AddQuestionScreen(),
       ),

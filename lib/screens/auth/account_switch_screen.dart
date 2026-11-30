@@ -24,7 +24,7 @@ class _AccountSwitchScreenState
   final AuthSession _session =
       AuthSession.instance;
 
-  void _switchAccount(String userId) {
+  Future<void> _switchAccount(String userId) async {
     final previousId =
         _session.isAuthenticated
             ? _session.currentUser.id
@@ -44,14 +44,23 @@ class _AccountSwitchScreenState
       return;
     }
 
-    // 🐺 تتبع الدخول/التبديل.
-    if (previousId == null) {
-      BeastTracker.instance.loggedIn(userId);
-    } else if (previousId != userId) {
-      BeastTracker.instance.accountSwitched(
-        fromUserId: previousId,
-        toUserId: userId,
-      );
+    // انتظر اكتمال مزامنة الهوية قبل تسجيل دخول/تبديل الحساب.
+    await BeastUserSession.instance.reconcile();
+    if (!mounted) return;
+
+    // لا ننسب الحدث إلى المستخدم الجديد إلا بعد تأكيد تطابق المحركين.
+    final session = BeastUserSession.instance;
+    final trackerBoundToTarget = session.boundUserId == userId &&
+        session.beast.userId == userId;
+    if (trackerBoundToTarget) {
+      if (previousId == null) {
+        BeastTracker.instance.loggedIn(userId);
+      } else if (previousId != userId) {
+        BeastTracker.instance.accountSwitched(
+          fromUserId: previousId,
+          toUserId: userId,
+        );
+      }
     }
 
     if (!mounted) return;

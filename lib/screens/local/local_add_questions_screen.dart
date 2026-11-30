@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/session/app_session.dart';
+import '../../core/beast/eternal/field_tracking.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_text_styles.dart';
 import '../../core/utils/categories.dart';
@@ -118,6 +119,7 @@ class _LocalAddQuestionsScreenState extends State<LocalAddQuestionsScreen> {
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'LocalWheelScreen'),
         builder: (_) => const LocalWheelScreen(),
       ),
     );
@@ -178,7 +180,8 @@ class _LocalAddQuestionsScreenState extends State<LocalAddQuestionsScreen> {
                       ),
                     ),
                   const SizedBox(height: 24),
-                  _buildField(_questionController, 'نص السؤال', 3),
+                  _buildField(_questionController, 'نص السؤال', 3,
+                      'local_question_text'),
                   const SizedBox(height: 12),
                   LiquidGlassContainer(
                     padding: const EdgeInsets.symmetric(
@@ -209,11 +212,14 @@ class _LocalAddQuestionsScreenState extends State<LocalAddQuestionsScreen> {
                   const SizedBox(height: 24),
                   Text('الخيارات الثلاثة', style: AppTextStyles.titleMedium),
                   const SizedBox(height: 12),
-                  _buildField(_option1Controller, 'الخيار 1', 1),
+                  _buildField(_option1Controller, 'الخيار 1', 1,
+                      'local_option_1'),
                   const SizedBox(height: 12),
-                  _buildField(_option2Controller, 'الخيار 2', 1),
+                  _buildField(_option2Controller, 'الخيار 2', 1,
+                      'local_option_2'),
                   const SizedBox(height: 12),
-                  _buildField(_option3Controller, 'الخيار 3', 1),
+                  _buildField(_option3Controller, 'الخيار 3', 1,
+                      'local_option_3'),
                   const SizedBox(height: 32),
                   ElevatedButton.icon(
                     onPressed: _addQuestion,
@@ -283,10 +289,12 @@ class _LocalAddQuestionsScreenState extends State<LocalAddQuestionsScreen> {
     TextEditingController controller,
     String hint,
     int maxLines,
+    String fieldId,
   ) {
     return LiquidGlassContainer(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: TextField(
+      child: TrackedTextField(
+        fieldId: fieldId,
         controller: controller,
         maxLines: maxLines,
         style: AppTextStyles.bodyLarge,

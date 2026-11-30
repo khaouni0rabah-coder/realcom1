@@ -20,6 +20,7 @@ class SocialRepliesSheet extends StatefulWidget {
   }) {
     return showModalBottomSheet(
       context: context,
+      routeSettings: const RouteSettings(name: 'SocialRepliesSheet'),
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       barrierColor:

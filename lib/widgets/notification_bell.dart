@@ -40,6 +40,7 @@ class _NotificationBellState
         await Navigator.push(
           context,
           MaterialPageRoute(
+            settings: const RouteSettings(name: 'NotificationsScreen'),
             builder: (_) =>
                 const NotificationsScreen(),
           ),

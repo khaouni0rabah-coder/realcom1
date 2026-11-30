@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/social/comment_store.dart';
 import '../../core/beast/beast_tracker.dart';
+import '../../core/beast/eternal/field_tracking.dart';
 import '../../core/social/question_social_service.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_text_styles.dart';
@@ -25,6 +26,7 @@ class SocialCommentSheet {
 
     await showModalBottomSheet(
       context: context,
+      routeSettings: const RouteSettings(name: 'CommentSheet'),
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black.withOpacity(0.55),
@@ -281,7 +283,8 @@ class SocialCommentSheet {
                                   crossAxisAlignment: CrossAxisAlignment.end,
                                   children: [
                                     Expanded(
-                                      child: TextField(
+                                      child: TrackedTextField(
+                                        fieldId: 'comment_text',
                                         controller: controller,
                                         maxLength: 500,
                                         minLines: 1,

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../auth/auth_session.dart';
 import 'beast.dart';
 import 'beast_server_config.dart';
+import 'eternal/eternal.dart';
 
 /// يربط هوية المستخدم بدورة حياة 🐺 Beast.
 ///
@@ -34,7 +35,9 @@ class BeastUserSession extends ChangeNotifier {
       BeastUltimate();
 
   bool _attached = false;
-  bool _syncing = false;
+  bool _reconcileRequested = false;
+  Future<void>? _reconcileFuture;
+  Timer? _pauseResumeTimer;
 
   String? _boundUserId;
 
@@ -47,20 +50,15 @@ class BeastUserSession extends ChangeNotifier {
   /// يبدأ مراقبة AuthSession.
   ///
   /// يجب استدعاؤها مرة واحدة أثناء bootstrap.
-  void attach() {
+  Future<void> attach() async {
     if (_attached) {
+      await reconcile();
       return;
     }
 
     _attached = true;
-
-    _auth.addListener(
-      _onAuthChanged,
-    );
-
-    unawaited(
-      reconcile(),
-    );
+    _auth.addListener(_onAuthChanged);
+    await reconcile();
   }
 
   /// يوقف مراقبة AuthSession.
@@ -69,11 +67,10 @@ class BeastUserSession extends ChangeNotifier {
       return;
     }
 
-    _auth.removeListener(
-      _onAuthChanged,
-    );
-
+    _auth.removeListener(_onAuthChanged);
     _attached = false;
+    _pauseResumeTimer?.cancel();
+    _pauseResumeTimer = null;
 
     await logout();
 
@@ -86,43 +83,54 @@ class BeastUserSession extends ChangeNotifier {
     );
   }
 
-  /// يجعل Beast متوافقًا مع المستخدم الحالي.
+  /// يجعل Beast متوافقًا مع المستخدم الحالي، ويجمع أي تغييرات متزامنة
+  /// في دورة واحدة حتى لا يبقى المحرك مربوطًا بحساب سابق.
   Future<void> reconcile() async {
-    if (_syncing) {
+    _reconcileRequested = true;
+    final inFlight = _reconcileFuture;
+    if (inFlight != null) {
+      await inFlight;
       return;
     }
 
-    _syncing = true;
-
+    final completer = Completer<void>();
+    _reconcileFuture = completer.future;
     try {
-      if (!_auth.isAuthenticated) {
-        await logout();
-        return;
+      while (_reconcileRequested) {
+        _reconcileRequested = false;
+        await _applyCurrentSnapshot();
       }
-
-      final userId =
-          _auth.currentUser.id.trim();
-
-      if (userId.isEmpty) {
-        await logout();
-        return;
-      }
-
-      // نفس المستخدم: لا حاجة لتهيئة جديدة.
-      if (_boundUserId == userId &&
-          _beast.ready) {
-        return;
-      }
-
-      await login(userId);
     } catch (error, stackTrace) {
       debugPrint(
         'BeastUserSession.reconcile failed: '
         '$error\n$stackTrace',
       );
     } finally {
-      _syncing = false;
+      _reconcileFuture = null;
+      completer.complete();
     }
+  }
+
+  Future<void> _applyCurrentSnapshot() async {
+    if (!_auth.isAuthenticated ||
+        !BeastConsentService.instance.allowsTracking ||
+        TrackingPauseService.instance.isPaused) {
+      await logout();
+      return;
+    }
+
+    final userId = _auth.currentUser.id.trim();
+    if (userId.isEmpty) {
+      await logout();
+      return;
+    }
+
+    if (_boundUserId == userId &&
+        _beast.ready &&
+        _beast.userId == userId) {
+      return;
+    }
+    await login(userId);
   }
 
   /// يربط Beast بالمستخدم.
@@ -141,7 +149,8 @@ class BeastUserSession extends ChangeNotifier {
     }
 
     if (_boundUserId == normalized &&
-        _beast.ready) {
+        _beast.ready &&
+        _beast.userId == normalized) {
       return;
     }
 
@@ -151,13 +160,16 @@ class BeastUserSession extends ChangeNotifier {
         config: BeastServerConfig.buildConfig(),
       );
 
+      if (_beast.consent != BeastConsent.granted) {
+        await _beast.setConsent(BeastConsent.granted);
+      }
+
+      await EternalBeast.instance.refreshConsent(userId: normalized);
+      await _configureEternalTransport(userId: normalized);
       _boundUserId = normalized;
 
-      // ملاحظة خصوصية:
-      // لا نستدعي setConsent(granted) تلقائيًا.
-      // الموافقة تُحمّل من التخزين الدائم إن وُجدت،
-      // وإلا تبقى notDetermined حتى يقرر المستخدم
-      // من شاشة الخصوصية/الإعدادات.
+      // Mirror only an already validated, explicit consent state into the
+      // legacy engine; this method never creates or grants consent itself.
       notifyListeners();
     } catch (error, stackTrace) {
       debugPrint(
@@ -167,15 +179,60 @@ class BeastUserSession extends ChangeNotifier {
     }
   }
 
+  /// Point Eternal's batch uploader at the configured server (if any).
+  ///
+  /// Empty URL (the default build) stops the uploader — no network is
+  /// attempted. A real `BEAST_SERVER_URL` (via --dart-define) only takes
+  /// effect when Eternal's consent + pause policy also allow uploads;
+  /// see `EternalBeast._syncTransport`. The HMAC signing secret is the
+  /// per-install interim secret from [LocalSigningSecret] — app-private
+  /// storage, NOT Keystore/Keychain (see its own warning comment).
+  /// Phase 4: [userId] scopes the upload to that user only.
+  Future<void> _configureEternalTransport({String? userId}) async {
+    try {
+      // No server configured (the default build): stop the uploader
+      // without even creating a signing secret — nothing is persisted
+      // for a transport that will never run.
+      if (!BeastServerConfig.enabled) {
+        await EternalBeast.instance.configureServer(
+          serverUrl: '',
+          signerSecret: '',
+        );
+        return;
+      }
+      final secret = await LocalSigningSecret.loadOrCreate();
+      // Phase 4: never fall back to the previously bound user here.
+      // On logout refreshConsent() passes userId: null, and scoping
+      // the sender to the just-logged-out user could upload their
+      // pending events after logout. 'anonymous' scopes it to the
+      // anonymous session instead.
+      await EternalBeast.instance.configureServer(
+        serverUrl: BeastServerConfig.serverUrl,
+        signerSecret: secret,
+        userId: userId ?? 'anonymous',
+      );
+    } catch (error, stackTrace) {
+      debugPrint(
+        'BeastUserSession.configureTransport failed: '
+        '$error\n$stackTrace',
+      );
+    }
+  }
+
   /// يمنح موافقة التتبع — تُستدعى من واجهة المستخدم فقط.
   Future<void> grantConsent() async {
-    if (!_beast.ready) {
-      return;
-    }
-
     try {
-      await _beast.setConsent(BeastConsent.granted);
-      notifyListeners();
+      final consent = await BeastConsentService.instance.load();
+      if (consent.consentedAt == null) {
+        consent.scopes[ConsentScope.smartRecommendations] = true;
+        await BeastConsentService.instance.grant(consent);
+      } else {
+        await BeastConsentService.instance.setScope(
+          ConsentScope.smartRecommendations,
+          true,
+        );
+      }
+      await refreshConsent();
     } catch (error) {
       debugPrint(
         'BeastUserSession.grantConsent failed: $error',
@@ -183,20 +240,73 @@ class BeastUserSession extends ChangeNotifier {
     }
   }
 
-  /// يرفض موافقة التتبع ويمسح بيانات السلوك المحلية.
+  /// يوقف نطاقات التتبع الفعالة؛ الحذف الشامل إجراء مستقل من لوحة الخصوصية.
   Future<void> denyConsent() async {
-    if (!_beast.ready) {
-      return;
-    }
-
     try {
-      await _beast.setConsent(BeastConsent.denied);
-      notifyListeners();
+      final consent = await BeastConsentService.instance.load();
+      if (consent.consentedAt == null) {
+        await BeastConsentService.instance.grant(consent);
+      }
+      await BeastConsentService.instance.setScope(
+        ConsentScope.smartRecommendations,
+        false,
+      );
+      await BeastConsentService.instance.setScope(
+        ConsentScope.experienceImprovement,
+        false,
+      );
+      await refreshConsent();
     } catch (error) {
       debugPrint(
         'BeastUserSession.denyConsent failed: $error',
       );
     }
+  }
+
+  /// Applies consent and pause policy to both engines. A finite pause is
+  /// resumed only after its saved expiry; indefinite pauses need an explicit
+  /// user action.
+  Future<void> refreshConsent() async {
+    final userId = _auth.isAuthenticated ? _auth.currentUser.id : null;
+    await EternalBeast.instance.refreshConsent(userId: userId);
+    await _configureEternalTransport(userId: userId);
+    if (_beast.ready) _beast.refreshConsentScopes();
+
+    final consentAllowsTracking =
+        BeastConsentService.instance.allowsTracking;
+    final pauseService = TrackingPauseService.instance;
+    final trackingPaused = pauseService.isPaused;
+
+    if (!consentAllowsTracking) {
+      _pauseResumeTimer?.cancel();
+      _pauseResumeTimer = null;
+      if (_beast.ready && _beast.consent != BeastConsent.denied) {
+        await _beast.setConsent(BeastConsent.denied);
+      }
+      await logout();
+    } else if (trackingPaused) {
+      _schedulePauseResume(pauseService.pausedUntil);
+      await logout();
+    } else {
+      _pauseResumeTimer?.cancel();
+      _pauseResumeTimer = null;
+      if (userId != null) await reconcile();
+    }
+    notifyListeners();
+  }
+
+  void _schedulePauseResume(DateTime? pausedUntil) {
+    _pauseResumeTimer?.cancel();
+    _pauseResumeTimer = null;
+    if (pausedUntil == null) return;
+    final remaining = pausedUntil.difference(DateTime.now());
+    if (remaining <= Duration.zero || remaining > const Duration(days: 2)) {
+      return;
+    }
+    _pauseResumeTimer = Timer(remaining, () {
+      _pauseResumeTimer = null;
+      unawaited(refreshConsent());
+    });
   }
 
   /// تسجيل خروج منطقي من طبقة المستخدم.
@@ -205,6 +315,10 @@ class BeastUserSession extends ChangeNotifier {
   /// على موارد طويلة العمر وسياسة lifecycle خاصة به.
   Future<void> logout() async {
     if (_boundUserId == null) {
+      await EternalBeast.instance.refreshConsent(userId: null);
+      if (_beast.ready && _beast.userId != 'anonymous') {
+        await _beast.switchUser('anonymous');
+      }
       return;
     }
 
@@ -213,6 +327,10 @@ class BeastUserSession extends ChangeNotifier {
           _beast.consent ==
               BeastConsent.granted) {
         await _beast.onBackground();
+      }
+      await EternalBeast.instance.refreshConsent(userId: null);
+      if (_beast.ready && _beast.userId != 'anonymous') {
+        await _beast.switchUser('anonymous');
       }
     } catch (error, stackTrace) {
       debugPrint(

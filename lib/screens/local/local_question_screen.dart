@@ -61,6 +61,7 @@ class _LocalQuestionScreenState extends State<LocalQuestionScreen> {
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(
+          settings: const RouteSettings(name: 'LocalResultScreen'),
           builder: (_) => LocalResultScreen(question: widget.question),
         ),
       );

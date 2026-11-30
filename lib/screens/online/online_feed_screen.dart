@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../core/auth/auth_session.dart';
 import '../../core/beast/beast_event_gateway.dart';
+import '../../core/beast/beast_recommendation_service.dart';
+import '../../core/beast/eternal/eternal_tracker.dart';
 import '../../core/online/feed_interaction_store.dart';
 import '../../core/online/question_pack_store.dart';
 import '../../core/theme/app_colors.dart';
@@ -15,8 +17,10 @@ import '../../models/question.dart';
 import '../../widgets/liquid_background.dart';
 import '../../widgets/liquid_glass_container.dart';
 import '../../widgets/swipeable_card.dart';
+import '../../widgets/visible_fraction_tracker.dart';
 import '../profile/profile_screen.dart';
 import 'pack_question_flow_screen.dart';
+import 'publisher_wheel_screen.dart';
 
 class OnlineFeedScreen extends StatefulWidget {
   const OnlineFeedScreen({
@@ -49,11 +53,73 @@ class _OnlineFeedScreenState
 
   double _dragProgress = 0.0;
 
+  /// When the current card became visible, for dwell measurement.
+  DateTime _currentCardShownAt = DateTime.now();
+
+  /// Last measured visible fraction (0.0..1.0) of the current card,
+  /// from VisibleFractionTracker. 1.0 until the first measurement.
+  double _currentCardVisibility = 1.0;
+
   @override
   void initState() {
     super.initState();
 
     _rebuildFeed();
+  }
+
+  /// Phase 2: log how long the current card was looked at before the user
+  /// moved on. Dwell only — no text, no coordinates.
+  void _logDwellForCurrent() {
+    if (_cards.isEmpty ||
+        _currentIndex < 0 ||
+        _currentIndex >= _cards.length) {
+      return;
+    }
+    final card = _cards[_currentIndex];
+    final dwellMs =
+        DateTime.now().difference(_currentCardShownAt).inMilliseconds;
+    if (dwellMs <= 0) return;
+    BeastEventGateway.instance.contentDuration(
+      itemId: card.question.id,
+      durationMs: dwellMs,
+      tags: card.question.hashtags,
+      category: card.question.categoryId.toString(),
+      creatorId: card.publisher.id,
+    );
+    // Phase 4: the visibility-aware dwell record. contentDuration
+    // above is the learning signal; this Eternal record carries the
+    // measured visible fraction (50%/100% thresholds from
+    // VisibleFractionTracker). It does not learn twice: Eternal's
+    // InstantLearningEngine no longer updates the Brain (single
+    // learning path — see eternal_learning.dart).
+    EternalTracker.instance.dwell(
+      itemId: card.question.id,
+      dwellMs: dwellMs,
+      visibilityPercent: _currentCardVisibility * 100,
+      tags: card.question.hashtags,
+      category: card.question.categoryId.toString(),
+    );
+  }
+
+  /// Phase 4: an impression is only real once the card is actually
+  /// visible. The old code logged it from inside build() the first
+  /// time the card was laid out, even if it was mostly off-screen.
+  /// The tracker reports threshold crossings (50% / 100%); the
+  /// impression is logged the first time >= 50% is visible.
+  void _onCardVisibility(FeedCard card, double fraction) {
+    if (!mounted) return;
+    _currentCardVisibility = fraction;
+    if (fraction < 0.5) return;
+    if (_impressionLogged.contains(card.id)) return;
+    _impressionLogged.add(card.id);
+    BeastEventGateway.instance.contentImpression(
+      itemId: card.question.id,
+      tags: card.question.hashtags,
+      category: card.question.categoryId.toString(),
+      creatorId: card.publisher.id,
+      position: _currentIndex,
+      source: 'online_feed',
+    );
   }
 
   // ─────────────────────────────────────
@@ -171,6 +237,36 @@ class _OnlineFeedScreenState
       _currentIndex =
           _cards.length - 1;
     }
+
+    // Phase 4: order the cards with Beast instead of ignoring it.
+    // BeastRecommendationService.rankInBackground falls back to the
+    // grouping order above when Beast is not ready or personalization
+    // is off, so the feed can never come back empty or crash here.
+    _rankFeedCards();
+  }
+
+  /// Order [_cards] with Beast's ranking (async, background).
+  void _rankFeedCards() {
+    if (_cards.length < 2) return;
+    BeastRecommendationService.instance.rankInBackground<FeedCard>(
+      items: List<FeedCard>.of(_cards),
+      idOf: (c) => c.question.id,
+      tagsOf: (c) => c.question.hashtags,
+      categoryOf: (c) => c.question.categoryId.toString(),
+      creatorIdOf: (c) => c.publisher.id,
+      context: 'online_feed',
+      isAlive: () => mounted,
+      onRanked: (ranked) {
+        setState(() {
+          _cards = ranked;
+          if (_currentIndex >= _cards.length) {
+            _currentIndex = _cards.length - 1;
+          }
+          _currentCardShownAt = DateTime.now();
+          _currentCardVisibility = 1.0;
+        });
+      },
+    );
   }
 
   // ─────────────────────────────────────
@@ -183,6 +279,8 @@ class _OnlineFeedScreenState
     if (_isTransitioning) {
       return;
     }
+
+    _logDwellForCurrent();
 
     _interactions.markInterested(
       card.id,
@@ -208,6 +306,8 @@ class _OnlineFeedScreenState
     if (_isTransitioning) {
       return;
     }
+
+    _logDwellForCurrent();
 
     _interactions.markNotInterested(
       card.id,
@@ -238,6 +338,8 @@ class _OnlineFeedScreenState
         _currentIndex++;
         _dragProgress = 0.0;
         _isTransitioning = false;
+        _currentCardShownAt = DateTime.now();
+        _currentCardVisibility = 1.0;
       });
     }
   }
@@ -309,6 +411,8 @@ class _OnlineFeedScreenState
   Future<void> _openQuestion(
     FeedCard card,
   ) async {
+    _logDwellForCurrent();
+
     _interactions.markOpened(
       card.id,
     );
@@ -325,6 +429,7 @@ class _OnlineFeedScreenState
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'PackQuestionFlowScreen'),
         builder: (_) =>
             PackQuestionFlowScreen(
           publisher:
@@ -341,6 +446,40 @@ class _OnlineFeedScreenState
 
     setState(() {
       _rebuildFeed();
+      _currentCardShownAt = DateTime.now();
+      _currentCardVisibility = 1.0;
+    });
+  }
+
+  /// Phase 2: the orphan PublisherWheelScreen gets its entry point here —
+  /// spin the wheel for this pack instead of answering in order.
+  Future<void> _openWheel(
+    FeedCard card,
+  ) async {
+    _logDwellForCurrent();
+
+    // No contentOpened here: the wheel screen logs the pack open on spin
+    // and the landed question on open, so the question is not counted twice.
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'PublisherWheelScreen'),
+        builder: (_) => PublisherWheelScreen(
+          publisher: card.publisher,
+          pack: card.pack,
+          questions: card.pack.questions,
+        ),
+      ),
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    setState(() {
+      _rebuildFeed();
+      _currentCardShownAt = DateTime.now();
+      _currentCardVisibility = 1.0;
     });
   }
 
@@ -354,6 +493,7 @@ class _OnlineFeedScreenState
     Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'ProfileScreen'),
         builder: (_) =>
             ProfileScreen(
           userId:
@@ -635,54 +775,41 @@ class _OnlineFeedScreenState
       );
 
       if (isCurrent) {
-        if (!_impressionLogged.contains(card.id)) {
-          _impressionLogged.add(card.id);
+        // Phase 4: the impression is no longer logged from inside
+        // build() (the old code counted a card the moment it was laid
+        // out, even if mostly off-screen). VisibleFractionTracker
+        // measures the real on-screen fraction after layout and calls
+        // _onCardVisibility on 50%/100% crossings; the impression is
+        // logged there, the first time >= 50% is visible.
+        content = VisibleFractionTracker(
+          onVisibilityChanged: (fraction) =>
+              _onCardVisibility(card, fraction),
+          child: SwipeableCard(
+            key: ValueKey(
+              card.id,
+            ),
+            onDragProgress: (progress) {
+              if (!mounted) {
+                return;
+              }
 
-          BeastEventGateway.instance.contentImpression(
-            itemId: card.question.id,
-            tags: card.question.hashtags,
-            category:
-                card.question.categoryId.toString(),
-            creatorId:
-                card.publisher.id,
-            position: index,
-            source: 'online_feed',
-          );
-        }
-
-        content =
-            SwipeableCard(
-          key: ValueKey(
-            card.id,
-          ),
-          onDragProgress: (progress) {
-            if (!mounted) {
-              return;
-            }
-
-            setState(() {
-              _dragProgress = progress;
-            });
-          },
-          onSwipeLeft:
-              () =>
-                  _markNotInterested(
-            card,
-          ),
-          onSwipeRight:
-              () =>
-                  _markInterested(
-            card,
-          ),
-          child:
-              GestureDetector(
-            behavior:
-                HitTestBehavior.opaque,
-            onTap: () =>
-                _openQuestion(
+              setState(() {
+                _dragProgress = progress;
+              });
+            },
+            onSwipeLeft: () => _markNotInterested(
               card,
             ),
-            child: content,
+            onSwipeRight: () => _markInterested(
+              card,
+            ),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _openQuestion(
+                card,
+              ),
+              child: content,
+            ),
           ),
         );
       } else {
@@ -988,6 +1115,22 @@ class _OnlineFeedScreenState
                                         );
                                       },
                                       primary: true,
+                                    ),
+
+                                    const SizedBox(
+                                      width: 16,
+                                    ),
+
+                                    _buildFeedActionButton(
+                                      icon:
+                                          Icons.casino_outlined,
+                                      tooltip:
+                                          'عجلة الأسئلة',
+                                      onTap: () {
+                                        _openWheel(
+                                          card,
+                                        );
+                                      },
                                     ),
 
                                     const SizedBox(

@@ -49,8 +49,7 @@ class BeastRecommendationService {
       return items;
     }
 
-    if (!_beast.ready ||
-        _beast.consent != BeastConsent.granted) {
+    if (!_beast.ready || !_beast.personalizationEnabled) {
       return items;
     }
 

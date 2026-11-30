@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 
+import '../../core/beast/beast_event_gateway.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_text_styles.dart';
 import '../../core/utils/categories.dart';
@@ -217,6 +218,14 @@ class _PublisherWheelScreenState
       _selectedSlot = null;
     });
 
+    // Phase 2: the spin itself is a semantic tap; the question it lands
+    // on is an open event (mirrored to Eternal, metadata only).
+    BeastEventGateway.instance.contentOpened(
+      itemId: widget.pack.id,
+      category: null,
+      creatorId: widget.publisher.id,
+    );
+
     Haptics.medium();
 
     await _controller.animateTo(
@@ -277,10 +286,18 @@ class _PublisherWheelScreenState
       return;
     }
 
+    BeastEventGateway.instance.contentOpened(
+      itemId: selectedQuestion.id,
+      tags: selectedQuestion.hashtags,
+      category: selectedQuestion.categoryId.toString(),
+      creatorId: widget.publisher.id,
+    );
+
     final completed =
         await Navigator.push<bool>(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'OnlineQuestionScreen'),
         builder: (_) =>
             OnlineQuestionScreen(
           question:
@@ -354,6 +371,7 @@ class _PublisherWheelScreenState
     showDialog<void>(
       context: context,
       barrierDismissible: false,
+      routeSettings: const RouteSettings(name: 'PublisherRoundCompleteDialog'),
       builder: (dialogContext) {
         return AlertDialog(
           backgroundColor:

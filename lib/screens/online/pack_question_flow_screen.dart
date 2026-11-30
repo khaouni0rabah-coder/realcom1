@@ -60,6 +60,7 @@ class _PackQuestionFlowScreenState
       final result = await Navigator.push<bool>(
         context,
         MaterialPageRoute(
+          settings: const RouteSettings(name: 'OnlineQuestionScreen'),
           builder: (_) => OnlineQuestionScreen(
             question: questions[index],
             publisher: widget.publisher,

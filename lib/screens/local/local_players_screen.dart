@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/session/app_session.dart';
+import '../../core/beast/eternal/field_tracking.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_text_styles.dart';
 import '../../models/player.dart';
@@ -62,6 +63,7 @@ class _LocalPlayersScreenState extends State<LocalPlayersScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'LocalAddQuestionsScreen'),
         builder: (_) => const LocalAddQuestionsScreen(),
       ),
     );
@@ -96,7 +98,8 @@ class _LocalPlayersScreenState extends State<LocalPlayersScreen> {
                     child: Row(
                       children: [
                         Expanded(
-                          child: TextField(
+                          child: TrackedTextField(
+                            fieldId: 'local_player_name',
                             controller: _controller,
                             style: AppTextStyles.bodyLarge,
                             decoration: const InputDecoration(

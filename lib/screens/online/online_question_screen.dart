@@ -52,6 +52,9 @@ class _OnlineQuestionScreenState
 
   late final Color _categoryColor;
 
+  /// Phase 2: when the question became visible, for dwell measurement.
+  final DateTime _openedAt = DateTime.now();
+
   bool get _isQuestionOwner {
     return widget.question.authorId != null &&
         widget.question.authorId ==
@@ -88,6 +91,24 @@ class _OnlineQuestionScreenState
       _selectedOptionId =
           _savedVoteOptionId;
     }
+  }
+
+  @override
+  void dispose() {
+    // Phase 2: how long the question was looked at (dwell only — the
+    // gateway mirrors it to Eternal as metadata, no text).
+    final dwellMs =
+        DateTime.now().difference(_openedAt).inMilliseconds;
+    if (dwellMs > 0) {
+      BeastEventGateway.instance.contentDuration(
+        itemId: widget.question.id,
+        durationMs: dwellMs,
+        tags: widget.question.hashtags,
+        category: widget.question.categoryId.toString(),
+        creatorId: widget.question.authorId,
+      );
+    }
+    super.dispose();
   }
 
   void _toggleLike() {
@@ -186,6 +207,7 @@ class _OnlineQuestionScreenState
         await Navigator.push<bool>(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'OnlineResultScreen'),
         builder: (_) =>
             OnlineResultScreen(
           question:
@@ -223,6 +245,7 @@ class _OnlineQuestionScreenState
     Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'OnlineResultScreen'),
         builder: (_) =>
             OnlineResultScreen(
           question:
@@ -329,6 +352,7 @@ class _OnlineQuestionScreenState
                               Navigator.push(
                                 context,
                                 MaterialPageRoute(
+                                  settings: const RouteSettings(name: 'ProfileScreen'),
                                   builder: (_) =>
                                       ProfileScreen(
                                     userId:

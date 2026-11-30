@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/auth/auth_session.dart';
 import '../../core/auth/user_directory.dart';
 import '../../core/beast/beast_tracker.dart';
+import '../../core/beast/eternal/eternal_tracker.dart';
 import '../../core/online/feed_interaction_store.dart';
 import '../../core/online/question_pack_store.dart';
 import '../../core/social/follow_store.dart';
@@ -45,6 +46,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   final _feedInteractions = FeedInteractionStore.instance;
 
   late final TabController _tabController;
+  int _lastTrackedTab = 0;
 
   @override
   void initState() {
@@ -53,10 +55,23 @@ class _ProfileScreenState extends State<ProfileScreen>
       length: 3,
       vsync: this,
     );
+    _tabController.addListener(_onTabChanged);
+  }
+
+  void _onTabChanged() {
+    final index = _tabController.index;
+    if (index == _lastTrackedTab) return;
+    _lastTrackedTab = index;
+    const tabs = <String>['packs', 'saved', 'likes'];
+    final safeIndex = index.clamp(0, tabs.length - 1).toInt();
+    final name = 'ProfileScreen.${tabs[safeIndex]}';
+    BeastTracker.instance.screenViewed(name);
+    EternalTracker.instance.screenViewed(name);
   }
 
   @override
   void dispose() {
+    _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     super.dispose();
   }
@@ -65,6 +80,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'EditProfileScreen'),
         builder: (_) => const EditProfileScreen(),
       ),
     );
@@ -78,6 +94,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'AddQuestionScreen'),
         builder: (_) => const AddQuestionScreen(),
       ),
     );
@@ -85,6 +102,35 @@ class _ProfileScreenState extends State<ProfileScreen>
     if (mounted) {
       setState(() {});
     }
+  }
+
+  /// Phase 2: profile scrolling, summarised only (start / update /
+  /// end — no high-frequency move samples, no coordinates). Velocity is
+  /// derived from scroll delta over wall-clock time between updates,
+  /// because ScrollUpdateNotification carries no velocity itself.
+  DateTime? _lastScrollUpdateAt;
+
+  bool _onScrollNotification(ScrollNotification notification) {
+    final tracker = EternalTracker.instance;
+    if (notification is ScrollStartNotification) {
+      tracker.scrollStarted();
+      _lastScrollUpdateAt = DateTime.now();
+    } else if (notification is ScrollUpdateNotification) {
+      final now = DateTime.now();
+      final previous = _lastScrollUpdateAt;
+      _lastScrollUpdateAt = now;
+      final elapsedMs =
+          previous == null ? 0 : now.difference(previous).inMilliseconds;
+      final delta = notification.scrollDelta ?? 0;
+      final velocity = elapsedMs <= 0
+          ? 0.0
+          : (delta.abs() / elapsedMs) * 1000;
+      tracker.scrollUpdated(delta, velocity);
+    } else if (notification is ScrollEndNotification) {
+      tracker.scrollEnded(0, 0);
+      _lastScrollUpdateAt = null;
+    }
+    return false;
   }
 
   void _toggleFollow(String userId) {
@@ -125,6 +171,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'PackQuestionFlowScreen'),
         builder: (_) => PackQuestionFlowScreen(
           publisher: publisher,
           pack: pack,
@@ -259,6 +306,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                 await Navigator.push(
                   context,
                   MaterialPageRoute(
+                    settings: const RouteSettings(name: 'AccountSwitchScreen'),
                     builder: (_) => const AccountSwitchScreen(),
                   ),
                 );
@@ -274,7 +322,9 @@ class _ProfileScreenState extends State<ProfileScreen>
         children: [
           const LiquidBackground(),
           SafeArea(
-            child: NestedScrollView(
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScrollNotification,
+              child: NestedScrollView(
               headerSliverBuilder: (context, innerBoxIsScrolled) {
                 return [
                   SliverToBoxAdapter(
@@ -398,6 +448,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                   ),
                 ],
               ),
+            ),
             ),
           ),
         ],

@@ -16,12 +16,16 @@ import 'beast.dart';
 class BeastServerConfig {
   BeastServerConfig._();
 
-  /// عنوان الخادم — ضع عنوانك هنا.
-  static const String serverUrl =
-      'https://your-app.up.railway.app';
+  /// Backend URL stays empty unless the deployment supplies a real endpoint.
+  /// Example: --dart-define=BEAST_SERVER_URL=https://api.example.com
+  static const String serverUrl = String.fromEnvironment(
+    'BEAST_SERVER_URL',
+    defaultValue: '',
+  );
 
   /// هل الاتصال بالخادم مفعّل؟
-  static bool get enabled => serverUrl.trim().isNotEmpty;
+  static bool get enabled =>
+      Uri.tryParse(serverUrl)?.hasScheme == true && serverUrl.trim().isNotEmpty;
 
   /// يبني إعدادات Beast الافتراضية للتطبيق.
   static BeastConfig buildConfig() {
@@ -32,9 +36,10 @@ class BeastServerConfig {
       privacy: BeastPrivacy.standard,
       autoRoutes: true,
       autoLifecycle: true,
-      autoNetwork: true,
-      autoPerformance: true,
-      autoCrashTracking: true,
+      autoNetwork: false,
+      autoPerformance: false,
+      autoCrashTracking: false,
+      autoTouchSummary: false,
       enableGzip: true,
     );
   }

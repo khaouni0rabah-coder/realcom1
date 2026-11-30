@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/auth/auth_session.dart';
+import '../../core/beast/eternal/field_tracking.dart';
 import '../../core/online/question_pack_store.dart';
 import '../../core/online/question_store.dart';
 import '../../core/theme/app_colors.dart';
@@ -509,7 +510,8 @@ class _AddQuestionScreenState
                 AppSpacing.x12,
           ),
 
-          TextFormField(
+          TrackedTextFormField(
+            fieldId: 'pack_question_text',
             controller:
                 draft.textController,
             minLines: 3,
@@ -793,7 +795,8 @@ class _AddQuestionScreenState
     required TextEditingController
         controller,
   }) {
-    return TextFormField(
+    return TrackedTextFormField(
+      fieldId: 'pack_option_text',
       controller:
           controller,
       maxLength:
@@ -960,7 +963,8 @@ class _AddQuestionScreenState
             children: [
               Expanded(
                 child:
-                    TextField(
+                    TrackedTextField(
+                  fieldId: 'pack_hashtag_text',
                   controller:
                       _hashtagController,
                   maxLength:
@@ -1133,7 +1137,8 @@ class _AddQuestionScreenState
 
                     LiquidGlassContainer(
                       child:
-                          TextFormField(
+                          TrackedTextFormField(
+                        fieldId: 'pack_title',
                         controller:
                             _packTitleController,
                         maxLength:

@@ -59,6 +59,7 @@ import 'package:sqflite/sqflite.dart';
 
 import 'beast_context.dart';
 import 'beast_forgetting.dart';
+import 'eternal/eternal_consent.dart';
 
 // ============================================================================
 // ENUMS
@@ -153,7 +154,7 @@ class BeastConfig {
   final Duration recommendationCacheTtl;
 
   const BeastConfig({
-    this.serverUrl = 'https://your-app.up.railway.app',
+    this.serverUrl = '',
     this.flushInterval = const Duration(seconds: 12),
     this.requestTimeout = const Duration(seconds: 6),
     this.sessionTimeout = const Duration(minutes: 30),
@@ -367,6 +368,7 @@ class BeastUserPreferences {
 // ============================================================================
 
 class BeastBrain {
+  bool learningEnabled = true;
   final Map<String, double> interests = {};
   final Map<String, double> dislikes = {};
   final Map<String, double> creatorAffinity = {};
@@ -407,6 +409,7 @@ class BeastBrain {
     double reward = 0,
     int? timestamp,
   }) {
+    if (!learningEnabled) return;
     final ts = timestamp ?? DateTime.now().millisecondsSinceEpoch;
 
     final previous = recent.isEmpty ? null : recent.last;
@@ -915,6 +918,7 @@ class _BrainEvent {
 // ============================================================================
 
 class BeastThompsonBandit {
+  bool learningEnabled = true;
   final Map<String, _BetaArm> _arms = {};
   final Random _rng = Random.secure();
 
@@ -930,6 +934,7 @@ class BeastThompsonBandit {
   }
 
   void update(String arm, double reward) {
+    if (!learningEnabled) return;
     final state = _arms.putIfAbsent(
       arm,
       () => _BetaArm(alpha: 1, beta: 1),
@@ -1002,6 +1007,7 @@ class _BetaArm {
 // ============================================================================
 
 class BeastLinUcb {
+  bool learningEnabled = true;
   final int dimensions;
   double alpha;
   final Map<String, List<double>> _aDiag = {};
@@ -1026,6 +1032,7 @@ class BeastLinUcb {
   }
 
   void update(String itemId, List<double> x, double reward) {
+    if (!learningEnabled) return;
     final a = _ensure(_aDiag, itemId, 1.0);
     final b = _ensure(_b, itemId, 0.0);
     final vector = _normalize(x);
@@ -1177,6 +1184,11 @@ class _CandidateSignals {
   final double session;
   final double prediction;
   final bool sessionIntent;
+  // Phase 4: context/mood + forgetting actually enter the score now
+  // (they used to be observed but never used by the ranker).
+  // Both are multipliers centred on 1.0: 1.0 means "no opinion".
+  final double contextMoodBoost;
+  final double forgettingBoost;
 
   const _CandidateSignals({
     required this.relevance,
@@ -1197,6 +1209,8 @@ class _CandidateSignals {
     required this.session,
     required this.prediction,
     required this.sessionIntent,
+    this.contextMoodBoost = 1.0,
+    this.forgettingBoost = 1.0,
   });
 }
 
@@ -1238,6 +1252,23 @@ class BeastUltimate {
   BeastConsent _consent = BeastConsent.notDetermined;
   bool _ready = false;
   bool _disposed = false;
+  // Phase 4: true only while dispose() is running its final writes.
+  // [_allowed] must stay true during that window, otherwise the final
+  // session-end event and flush are silently dropped (the old bug:
+  // dispose set _disposed = true first, then tried to write).
+  bool _disposing = false;
+  // Phase 4: stops the performance frame loop. [_onFrame] re-schedules
+  // itself after every frame, so a plain timer cancel cannot stop it.
+  bool _performanceActive = false;
+  // Phase 4: saved so dispose() can restore the handlers that were
+  // installed by [_installCrashTracking] instead of overwriting the
+  // app's previous handlers forever.
+  FlutterErrorHandler? _previousFlutterErrorHandler;
+  ui.ErrorCallback? _previousPlatformErrorHandler;
+  // Phase 4: stored so dispose() can remove the global pointer route
+  // and the lifecycle observer that init() registered.
+  PointerRoute? _touchRoute;
+  _LifecycleObserver? _lifecycleObserver;
   bool _flushRunning = false;
   bool _syncRunning = false;
   bool _modelSyncRunning = false;
@@ -1245,6 +1276,9 @@ class BeastUltimate {
   String _userId = 'anonymous';
   String _sessionId = '';
   String _screen = 'unknown';
+  String _rootScreen = 'AuthGate';
+  String? _onlineAppShellScreen;
+  String? _profileTabScreen;
   String _modelVersion = 'edge-0';
 
   double _explorationRate = 0.15;
@@ -1267,12 +1301,32 @@ class BeastUltimate {
 
   BeastConsent get consent => _consent;
   bool get ready => _ready;
-  bool get analyticsEnabled => _consent == BeastConsent.granted;
+  bool get analyticsEnabled =>
+      _consent == BeastConsent.granted &&
+      BeastConsentService.instance.allowsTracking &&
+      !TrackingPauseService.instance.isPaused;
+  bool get personalizationEnabled =>
+      analyticsEnabled &&
+      BeastConsentService.instance.allows(ConsentScope.smartRecommendations);
   String get userId => _userId;
   String get sessionId => _sessionId;
   String get currentScreen => _screen;
+  String get rootScreenName => _rootScreen;
+  String? get onlineAppShellScreen => _onlineAppShellScreen;
+  String? get profileTabScreen => _profileTabScreen;
   String get modelVersion => _modelVersion;
   Stream<Map<String, dynamic>> get eventStream => _eventStream.stream;
+
+  void rememberTrackedScreen(String screenName) {
+    final normalized = screenName.trim();
+    if (normalized == 'HomeScreen' || normalized == 'AccountSwitchScreen') {
+      _rootScreen = normalized;
+    } else if (normalized.startsWith('OnlineAppShell.')) {
+      _onlineAppShellScreen = normalized;
+    } else if (normalized.startsWith('ProfileScreen.')) {
+      _profileTabScreen = normalized;
+    }
+  }
 
   // --------------------------------------------------------------------------
   // INIT
@@ -1307,10 +1361,14 @@ class BeastUltimate {
     _screenStartedAt = now;
     _lastActivityAt = now;
     _ready = true;
+    _syncLearningPolicy();
 
     if (_config.autoNetwork) await _initNetwork();
     if (_config.autoLifecycle) {
-      WidgetsBinding.instance.addObserver(_LifecycleObserver(this));
+      // Phase 4: keep the observer so dispose() can remove it again.
+      // Registering an anonymous observer here used to leak it forever.
+      _lifecycleObserver ??= _LifecycleObserver(this);
+      WidgetsBinding.instance.addObserver(_lifecycleObserver!);
     }
     if (_config.autoPerformance) _startPerformanceMonitor();
     if (_config.autoTouchSummary) _attachTouchTracking();
@@ -1328,7 +1386,7 @@ class BeastUltimate {
     );
 
     if (analyticsEnabled) {
-      brain.applySessionDecay();
+      if (personalizationEnabled) brain.applySessionDecay();
       await _writeEvent(
         BeastEventType.sessionStart,
         {
@@ -1337,7 +1395,7 @@ class BeastUltimate {
         },
         priority: 3,
       );
-      await syncModel();
+      if (personalizationEnabled) await syncModel();
     }
   }
 
@@ -1370,6 +1428,16 @@ class BeastUltimate {
     _cache.clear();
     brain.clear();
     preferences.clear();
+    // Phase 4 — user-memory isolation (highest priority): the context /
+    // mood engine and the adaptive-forgetting traces are per-user state
+    // too. They were never reset here, so the previous user's mood,
+    // context history and forgetting weights survived the switch whenever
+    // the new user had no persisted state of their own (the load below
+    // only restores forgetting when a saved copy exists). Reset both
+    // in memory first; _loadPersistentState then restores the new
+    // user's own saved forgetting (if any) on top of a clean slate.
+    contextEngine.reset();
+    forgetting.clear();
     thompson.importState(const <String, dynamic>{});
     _linUcb = BeastLinUcb(dimensions: _config.embeddingDimension);
 
@@ -1381,6 +1449,7 @@ class BeastUltimate {
     _lastActivityAt = now;
 
     await _loadPersistentState();
+    _syncLearningPolicy();
 
     if (_allowed()) {
       await _writeEvent(
@@ -1399,16 +1468,17 @@ class BeastUltimate {
     if (!_ready) return;
 
     _consent = value;
+    _syncLearningPolicy();
     await _saveMeta('consent', value.name);
 
     if (value == BeastConsent.granted) {
-      brain.applySessionDecay();
+      if (personalizationEnabled) brain.applySessionDecay();
       await _writeEvent(
         BeastEventType.sessionStart,
         {'session_id': _sessionId, 'model_version': _modelVersion},
         priority: 3,
       );
-      await syncModel();
+      if (personalizationEnabled) await syncModel();
     } else {
       await _eraseBehavior();
     }
@@ -1419,9 +1489,21 @@ class BeastUltimate {
   // --------------------------------------------------------------------------
 
   Future<void> screen(String name) async {
-    if (!_allowed()) return;
+    rememberTrackedScreen(name);
+    if (!_allowed()) {
+      _screen = 'unknown';
+      _screenStartedAt = 0;
+      return;
+    }
     final next = name.trim();
-    if (next.isEmpty || next == _screen) return;
+    if (next.isEmpty) return;
+    if (!BeastConsentService.instance.allowsExperienceTracking) {
+      // Recommendation-only consent does not include screen telemetry/context.
+      _screen = 'unknown';
+      _screenStartedAt = 0;
+      return;
+    }
+    if (next == _screen) return;
 
     final now = DateTime.now().millisecondsSinceEpoch;
     if (_screenStartedAt > 0) {
@@ -1522,7 +1604,14 @@ class BeastUltimate {
   }) async {
     if (!_allowed()) return;
 
-    _observeContext(type: 'impression', itemId: itemId, tags: tags, value: 0.02);
+    // Phase 4: a bare impression is NOT evidence of liking. The old
+    // code passed value: 0.02 here, which reinforced the adaptive-
+    // forgetting traces (and gave the Brain a small positive reward)
+    // for content the user merely scrolled past. Impression now only
+    // observes context (for mood/energy) and counts the impression;
+    // a real signal comes from dwell/open/like, which carry their own
+    // rewards. Reward change, documented: impression reward 0.02 -> 0.
+    _observeContext(type: 'impression', itemId: itemId, tags: tags);
 
     brain.ingest(
       itemId: itemId,
@@ -1530,7 +1619,7 @@ class BeastUltimate {
       tags: tags,
       category: category,
       creatorId: creatorId,
-      reward: 0.02,
+      reward: 0.0,
     );
 
     await _persistLearningState();
@@ -2271,6 +2360,8 @@ class BeastUltimate {
             'linucb': linScore,
             'bandit': banditSample,
             'exploration': exploration,
+            'context_mood_boost': signals.contextMoodBoost,
+            'forgetting_boost': signals.forgettingBoost,
           },
           metadata: {
             ...candidate.metadata,
@@ -2373,6 +2464,18 @@ class BeastUltimate {
       preference + category * 0.55 + creator * 0.60 + item * 0.20,
     );
 
+    // Phase 4: wire context/mood and forgetting into the score.
+    // contextEngine.snapshot.boosts already merges the context boost
+    // map (e.g. 'educational': 1.4 in focusTime) with the mood boost
+    // map (e.g. 'comedy': 1.5 when happy). Take the strongest matching
+    // boost for this candidate's tags/category; no match = 1.0.
+    // forgetting.recommendationBoost returns 1.0 when there is no
+    // trace for the item, and 0.05..2.0 otherwise (strong, fresh,
+    // positive evidence boosts; strong negative evidence suppresses).
+    final contextMoodBoost = _contextMoodBoost(candidate);
+    final forgettingBoost =
+        forgetting.recommendationBoost(candidate.itemId);
+
     return _CandidateSignals(
       relevance: relevance,
       preference: preference,
@@ -2392,7 +2495,32 @@ class BeastUltimate {
       session: session,
       prediction: prediction,
       sessionIntent: session > 0.45,
+      contextMoodBoost: contextMoodBoost,
+      forgettingBoost: forgettingBoost,
     );
+  }
+
+  /// Strongest context/mood boost matching this candidate, or 1.0.
+  ///
+  /// Boost keys are plain words ('news', 'educational', 'comedy'...),
+  /// so they are matched against the candidate's normalised tags and
+  /// category. The maximum (not the product) is used so several
+  /// matching tags cannot stack into an extreme multiplier.
+  double _contextMoodBoost(BeastCandidate candidate) {
+    final boosts = contextEngine.snapshot.boosts;
+    if (boosts.isEmpty) return 1.0;
+    var best = 1.0;
+    final keys = <String>{
+      for (final tag in candidate.tags) tag.trim().toLowerCase(),
+      if (candidate.category != null)
+        candidate.category!.trim().toLowerCase(),
+    };
+    for (final key in keys) {
+      if (key.isEmpty) continue;
+      final boost = boosts[key];
+      if (boost != null && boost.isFinite && boost > best) best = boost;
+    }
+    return best.clamp(0.5, 1.5).toDouble();
   }
 
   List<double> _contextVector(String context) {
@@ -2432,6 +2560,10 @@ class BeastUltimate {
     result += signals.sequence * 0.50;
     result += signals.recency * 0.18;
     result += signals.ctr * 0.60;
+    // Phase 4: context/mood and forgetting enter the score here, as
+    // centred deviations from 1.0, so a neutral state changes nothing.
+    result += (signals.contextMoodBoost - 1.0) * 0.50;
+    result += (signals.forgettingBoost - 1.0) * 0.40;
     result += _squash(signals.prediction - 0.5) * 0.40;
     result += linScore * 0.25;
     result += _squash(banditSample - 0.5) * 0.30;
@@ -2850,13 +2982,19 @@ class BeastUltimate {
   // --------------------------------------------------------------------------
 
   Future<void> syncExperiences() async {
-    if (!_allowed() || _syncRunning || _db == null || _http == null) return;
+    if (!personalizationEnabled ||
+        !BeastConsentService.instance.allowsExperienceTracking ||
+        _config.serverUrl.trim().isEmpty ||
+        _syncRunning ||
+        _db == null ||
+        _http == null) return;
 
     _syncRunning = true;
     try {
       final rows = await _db!.query(
         'experiences',
-        where: 'synced = 0',
+        where: 'synced = 0 AND user_id = ?',
+        whereArgs: <Object?>[_userId],
         orderBy: 'id ASC',
         limit: 200,
       );
@@ -2906,7 +3044,11 @@ class BeastUltimate {
   }
 
   Future<void> syncModel() async {
-    if (!_allowed() || _modelSyncRunning || _http == null) return;
+    if (!personalizationEnabled ||
+        !BeastConsentService.instance.allowsExperienceTracking ||
+        _config.serverUrl.trim().isEmpty ||
+        _modelSyncRunning ||
+        _http == null) return;
 
     _modelSyncRunning = true;
     try {
@@ -2959,15 +3101,20 @@ class BeastUltimate {
   // --------------------------------------------------------------------------
 
   Future<void> flush() async {
-    if (!_allowed() || _flushRunning || _db == null || _http == null) return;
+    if (!_allowed() ||
+        !BeastConsentService.instance.allowsExperienceTracking ||
+        _config.serverUrl.trim().isEmpty ||
+        _flushRunning ||
+        _db == null ||
+        _http == null) return;
 
     _flushRunning = true;
     try {
       final now = DateTime.now().millisecondsSinceEpoch;
       final rows = await _db!.query(
         'events',
-        where: 'next_retry_at <= ?',
-        whereArgs: [now],
+        where: 'user_id = ? AND next_retry_at <= ?',
+        whereArgs: <Object?>[_userId, now],
         orderBy: 'priority DESC, id ASC',
         limit: _config.batchSize,
       );
@@ -3033,8 +3180,8 @@ class BeastUltimate {
       final now = DateTime.now().millisecondsSinceEpoch;
       final rows = await _db!.query(
         'events',
-        where: 'next_retry_at <= ?',
-        whereArgs: [now],
+        where: 'user_id = ? AND next_retry_at <= ?',
+        whereArgs: <Object?>[_userId, now],
         orderBy: 'priority DESC, id ASC',
         limit: _config.batchSize,
       );
@@ -3087,10 +3234,16 @@ class BeastUltimate {
   // --------------------------------------------------------------------------
 
   void _startPerformanceMonitor() {
+    // Phase 4: the loop is gated on [_performanceActive] so dispose()
+    // can actually stop it. The old code re-scheduled the callback
+    // unconditionally after every frame, so it kept running (and
+    // writing events) after dispose().
+    _performanceActive = true;
     SchedulerBinding.instance.addPostFrameCallback(_onFrame);
   }
 
   void _onFrame(Duration timestamp) {
+    if (!_performanceActive || _disposed || _disposing) return;
     if (_ready && _allowed()) {
       final now = DateTime.now();
       if (_lastFrameAt != null) {
@@ -3120,7 +3273,12 @@ class BeastUltimate {
         );
       }
     }
-    SchedulerBinding.instance.addPostFrameCallback(_onFrame);
+    // Phase 4: only re-schedule while the monitor is still active.
+    // The old unconditional re-schedule kept the loop (and its event
+    // writes) alive after dispose().
+    if (_performanceActive && !_disposed && !_disposing) {
+      SchedulerBinding.instance.addPostFrameCallback(_onFrame);
+    }
   }
 
   Future<void> _initNetwork() async {
@@ -3147,6 +3305,13 @@ class BeastUltimate {
   }
 
   void _installCrashTracking() {
+    // Phase 4: save the handlers that are already installed, so
+    // dispose() can restore them. The old code overwrote
+    // FlutterError.onError and PlatformDispatcher.onError and never
+    // gave them back, which also swallowed the app's own handlers.
+    _previousFlutterErrorHandler ??= FlutterError.onError;
+    _previousPlatformErrorHandler ??=
+        ui.PlatformDispatcher.instance.onError;
     FlutterError.onError = (details) {
       unawaited(
         _writeEvent(
@@ -3160,7 +3325,12 @@ class BeastUltimate {
           priority: 3,
         ),
       );
-      FlutterError.presentError(details);
+      final previous = _previousFlutterErrorHandler;
+      if (previous != null) {
+        previous(details);
+      } else {
+        FlutterError.presentError(details);
+      }
     };
 
     ui.PlatformDispatcher.instance.onError = (error, stack) {
@@ -3175,16 +3345,21 @@ class BeastUltimate {
           priority: 3,
         ),
       );
+      final previous = _previousPlatformErrorHandler;
+      if (previous != null) return previous(error, stack);
       return true;
     };
   }
 
   void _attachTouchTracking() {
-    GestureBinding.instance.pointerRouter.addGlobalRoute((event) {
+    // Phase 4: keep the route so dispose() can remove it. The old
+    // anonymous closure could never be removed from the PointerRouter.
+    _touchRoute ??= (event) {
       if (event is PointerDownEvent) {
         recordPointerDown(event);
       }
-    });
+    };
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_touchRoute!);
   }
 
   void recordPointerDown(PointerDownEvent event) {
@@ -3235,7 +3410,7 @@ class BeastUltimate {
 
     _db = await openDatabase(
       p.join(root, 'beast_small_ultimate.db'),
-      version: 2,
+      version: 3,
       onConfigure: (db) async {
         await db.execute('PRAGMA journal_mode=WAL');
       },
@@ -3250,6 +3425,52 @@ class BeastUltimate {
             );
           } catch (_) {}
         }
+        if (oldVersion < 3) {
+          await db.execute(
+            "ALTER TABLE events ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+          );
+          await db.execute(
+            "ALTER TABLE experiences ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+          );
+
+          // Older events embed their owner in their JSON envelope. Restore
+          // that owner. Rows without a provable owner remain quarantined with
+          // an empty user_id and are excluded from reads, exports, and sync.
+          final oldEvents = await db.query(
+            'events',
+            columns: <String>['id', 'payload'],
+          );
+          final batch = db.batch();
+          var attributedEvents = 0;
+          for (final row in oldEvents) {
+            try {
+              final decoded = jsonDecode(row['payload'] as String);
+              final owner = decoded is Map
+                  ? decoded['user_id']?.toString() ?? ''
+                  : '';
+              if (owner.isNotEmpty) {
+                batch.update(
+                  'events',
+                  <String, Object?>{'user_id': owner},
+                  where: 'id = ?',
+                  whereArgs: <Object?>[row['id']],
+                );
+                attributedEvents++;
+              }
+            } catch (_) {}
+          }
+          if (attributedEvents > 0) {
+            await batch.commit(noResult: true);
+          }
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_events_user '
+            'ON events(user_id, next_retry_at, priority DESC, id)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_experiences_user '
+            'ON experiences(user_id, synced, id)',
+          );
+        }
       },
     );
   }
@@ -3259,6 +3480,7 @@ class BeastUltimate {
       CREATE TABLE events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         event_id TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL DEFAULT '',
         event_type TEXT NOT NULL,
         payload TEXT NOT NULL,
         created_at INTEGER NOT NULL,
@@ -3272,11 +3494,16 @@ class BeastUltimate {
       'CREATE INDEX idx_events_ready '
       'ON events(next_retry_at, priority DESC, id)',
     );
+    await db.execute(
+      'CREATE INDEX idx_events_user '
+      'ON events(user_id, next_retry_at, priority DESC, id)',
+    );
 
     await db.execute('''
       CREATE TABLE experiences (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         experience_id TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL DEFAULT '',
         item_id TEXT NOT NULL,
         event_type TEXT NOT NULL,
         reward REAL NOT NULL DEFAULT 0,
@@ -3294,6 +3521,9 @@ class BeastUltimate {
 
     await db.execute(
       'CREATE INDEX idx_experiences_sync ON experiences(synced, id)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_experiences_user ON experiences(user_id, synced, id)',
     );
 
     await db.execute('''
@@ -3467,7 +3697,7 @@ class BeastUltimate {
     required Map<String, dynamic> context,
   }) async {
     final db = _db;
-    if (db == null || !_allowed()) return;
+    if (db == null || !_allowed() || !personalizationEnabled) return;
 
     final clippedReward = reward.clamp(-1.0, 1.0).toDouble();
     final error = clippedReward - prediction;
@@ -3476,6 +3706,7 @@ class BeastUltimate {
       'experiences',
       {
         'experience_id': _id(),
+        'user_id': _userId,
         'item_id': itemId,
         'event_type': eventType,
         'reward': clippedReward,
@@ -3500,7 +3731,10 @@ class BeastUltimate {
     Map<String, dynamic> data, {
     int priority = 1,
   }) async {
-    if (!_allowed()) return;
+    if (!_allowed() ||
+        !BeastConsentService.instance.allowsExperienceTracking) {
+      return;
+    }
     final db = _db;
     if (db == null) return;
 
@@ -3508,6 +3742,9 @@ class BeastUltimate {
     final event = {
       'event_id': _id(),
       'event_type': type.name,
+      'app_id': 'welibre',
+      'app_name': 'WeLibre',
+      'app_version': '1.0.0+1',
       'user_id': _userId,
       'session_id': _sessionId,
       'screen': _screen,
@@ -3521,6 +3758,7 @@ class BeastUltimate {
       'events',
       {
         'event_id': event['event_id'],
+        'user_id': _userId,
         'event_type': type.name,
         'payload': jsonEncode(event),
         'created_at': now.millisecondsSinceEpoch,
@@ -3585,7 +3823,8 @@ class BeastUltimate {
 
   Future<int> pendingEvents() async {
     final result = await _db?.rawQuery(
-          'SELECT COUNT(*) AS count FROM events',
+          'SELECT COUNT(*) AS count FROM events WHERE user_id = ?',
+          <Object?>[_userId],
         ) ??
         [];
     return Sqflite.firstIntValue(result) ?? 0;
@@ -3593,7 +3832,9 @@ class BeastUltimate {
 
   Future<int> pendingExperiences() async {
     final result = await _db?.rawQuery(
-          'SELECT COUNT(*) AS count FROM experiences WHERE synced = 0',
+          'SELECT COUNT(*) AS count FROM experiences '
+          'WHERE synced = 0 AND user_id = ?',
+          <Object?>[_userId],
         ) ??
         [];
     return Sqflite.firstIntValue(result) ?? 0;
@@ -3603,19 +3844,55 @@ class BeastUltimate {
     brain.clear();
     preferences.clear();
     _cache.clear();
-    await _db?.delete('events');
-    await _db?.delete('experiences');
-    await _db?.delete('meta');
-    _consent = BeastConsent.notDetermined;
+    // Phase 4: in-memory context/mood and forgetting traces must go too.
+    // Their persisted copies are already removed below by
+    // _deleteScopedBehaviorMeta (it deletes every user-scoped meta key
+    // except consent, including 'forgetting'), but the live objects
+    // would otherwise keep scoring with the deleted user's state until
+    // the next app restart.
+    contextEngine.reset();
+    forgetting.clear();
+    final userId = _userId.trim().isEmpty ? 'anonymous' : _userId.trim();
+    await _db?.delete('events',
+        where: 'user_id = ?', whereArgs: <Object?>[userId]);
+    await _db?.delete('experiences',
+        where: 'user_id = ?', whereArgs: <Object?>[userId]);
+    await _deleteScopedBehaviorMeta();
+    thompson.importState(const <String, dynamic>{});
+    _linUcb = BeastLinUcb(dimensions: _config.embeddingDimension);
+    _syncLearningPolicy();
   }
 
   Future<void> _eraseBehavior() async {
     brain.clear();
     preferences.clear();
     _cache.clear();
-    await _db?.delete('events');
-    await _db?.delete('experiences', where: 'synced = 0');
-    await _saveMeta('preferences', jsonEncode(preferences.toJson()));
+    // Phase 4: same isolation as deleteAllLocalData — see above.
+    contextEngine.reset();
+    forgetting.clear();
+    final userId = _userId.trim().isEmpty ? 'anonymous' : _userId.trim();
+    await _db?.delete('events',
+        where: 'user_id = ?', whereArgs: <Object?>[userId]);
+    await _db?.delete('experiences',
+        where: 'user_id = ?', whereArgs: <Object?>[userId]);
+    await _deleteScopedBehaviorMeta();
+    thompson.importState(const <String, dynamic>{});
+    _linUcb = BeastLinUcb(dimensions: _config.embeddingDimension);
+    _syncLearningPolicy();
+  }
+
+  Future<void> _deleteScopedBehaviorMeta() async {
+    final userId = _userId.trim().isEmpty ? 'anonymous' : _userId.trim();
+    final prefix = 'user:$userId:';
+    await _db?.delete(
+      'meta',
+      where: 'substr(key, 1, ?) = ? AND key != ?',
+      whereArgs: <Object?>[
+        prefix.length,
+        prefix,
+        _scopedMetaKey('consent'),
+      ],
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -3672,8 +3949,16 @@ class BeastUltimate {
   // --------------------------------------------------------------------------
 
   Future<void> dispose() async {
-    if (_disposed) return;
-    _disposed = true;
+    if (_disposed || _disposing) return;
+    // Phase 4 — lifecycle fix. The old code set _disposed = true FIRST
+    // and only then tried to write the session-end event and flush;
+    // _writeEvent/flush/sync all check _allowed(), which requires
+    // !_disposed, so the final writes were always silently dropped.
+    // Order now: stop new work, do the final writes while _allowed()
+    // is still true, and only then mark the engine disposed and tear
+    // down resources.
+    _disposing = true;
+    _performanceActive = false;
 
     if (analyticsEnabled) {
       await _writeEvent(
@@ -3684,6 +3969,29 @@ class BeastUltimate {
       await flushTouchSummary();
       await syncExperiences();
       await flush();
+    }
+
+    _disposed = true;
+    _disposing = false;
+
+    // Undo everything init() registered, in reverse order.
+    if (_lifecycleObserver != null) {
+      WidgetsBinding.instance.removeObserver(_lifecycleObserver!);
+      _lifecycleObserver = null;
+    }
+    if (_touchRoute != null) {
+      GestureBinding.instance.pointerRouter
+          .removeGlobalRoute(_touchRoute!);
+      _touchRoute = null;
+    }
+    if (_previousFlutterErrorHandler != null) {
+      FlutterError.onError = _previousFlutterErrorHandler;
+      _previousFlutterErrorHandler = null;
+    }
+    if (_previousPlatformErrorHandler != null) {
+      ui.PlatformDispatcher.instance.onError =
+          _previousPlatformErrorHandler;
+      _previousPlatformErrorHandler = null;
     }
 
     _flushTimer?.cancel();
@@ -3705,7 +4013,22 @@ class BeastUltimate {
   bool _allowed() =>
       _ready &&
       !_disposed &&
-      _consent == BeastConsent.granted;
+      analyticsEnabled;
+
+  void refreshConsentScopes() {
+    _syncLearningPolicy();
+    if (!BeastConsentService.instance.allowsExperienceTracking) {
+      _screen = 'unknown';
+      _screenStartedAt = 0;
+    }
+  }
+
+  void _syncLearningPolicy() {
+    final enabled = personalizationEnabled;
+    brain.learningEnabled = enabled;
+    thompson.learningEnabled = enabled;
+    _linUcb?.learningEnabled = enabled;
+  }
 
   Future<void> _ensureSession() async {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -3736,16 +4059,21 @@ class BeastUltimate {
     final db = _db;
     if (db == null) return;
     final result = await db.rawQuery(
-      'SELECT COUNT(*) AS count FROM events',
+      'SELECT COUNT(*) AS count FROM events WHERE user_id = ?',
+      <Object?>[_userId],
     );
     final count = Sqflite.firstIntValue(result) ?? 0;
     if (count <= _config.maxEvents) return;
 
     await db.delete(
       'events',
-      where:
-          'id IN (SELECT id FROM events ORDER BY priority ASC, id ASC LIMIT ?)',
-      whereArgs: [count - _config.maxEvents],
+      where: 'user_id = ? AND id IN (SELECT id FROM events '
+          'WHERE user_id = ? ORDER BY priority ASC, id ASC LIMIT ?)',
+      whereArgs: <Object?>[
+        _userId,
+        _userId,
+        count - _config.maxEvents,
+      ],
     );
   }
 
@@ -3753,16 +4081,21 @@ class BeastUltimate {
     final db = _db;
     if (db == null) return;
     final result = await db.rawQuery(
-      'SELECT COUNT(*) AS count FROM experiences',
+      'SELECT COUNT(*) AS count FROM experiences WHERE user_id = ?',
+      <Object?>[_userId],
     );
     final count = Sqflite.firstIntValue(result) ?? 0;
     if (count <= _config.maxExperiences) return;
 
     await db.delete(
       'experiences',
-      where:
-          'id IN (SELECT id FROM experiences ORDER BY synced DESC, id ASC LIMIT ?)',
-      whereArgs: [count - _config.maxExperiences],
+      where: 'user_id = ? AND id IN (SELECT id FROM experiences '
+          'WHERE user_id = ? ORDER BY synced DESC, id ASC LIMIT ?)',
+      whereArgs: <Object?>[
+        _userId,
+        _userId,
+        count - _config.maxExperiences,
+      ],
     );
   }
 
@@ -3770,16 +4103,22 @@ class BeastUltimate {
     final db = _db;
     if (db == null) return;
     final result = await db.rawQuery(
-      'SELECT COUNT(*) AS count FROM experiences WHERE synced = 1',
+      'SELECT COUNT(*) AS count FROM experiences '
+      'WHERE synced = 1 AND user_id = ?',
+      <Object?>[_userId],
     );
     final count = Sqflite.firstIntValue(result) ?? 0;
     if (count <= _config.retainedSyncedExperiences) return;
 
     await db.delete(
       'experiences',
-      where:
-          'id IN (SELECT id FROM experiences WHERE synced = 1 ORDER BY id ASC LIMIT ?)',
-      whereArgs: [count - _config.retainedSyncedExperiences],
+      where: 'user_id = ? AND id IN (SELECT id FROM experiences '
+          'WHERE synced = 1 AND user_id = ? ORDER BY id ASC LIMIT ?)',
+      whereArgs: <Object?>[
+        _userId,
+        _userId,
+        count - _config.retainedSyncedExperiences,
+      ],
     );
   }
 
@@ -3865,7 +4204,13 @@ class BeastUltimate {
     String context,
     int limit,
   ) async {
-    if (_http == null || _config.serverUrl.trim().isEmpty) return [];
+    if (!_allowed() ||
+        !personalizationEnabled ||
+        !BeastConsentService.instance.allowsExperienceTracking ||
+        _http == null ||
+        _config.serverUrl.trim().isEmpty) {
+      return [];
+    }
 
     try {
       final response = await _http!.post(
@@ -4026,6 +4371,13 @@ class BeastNavigatorObserver extends NavigatorObserver {
 
   String _routeName(Route<dynamic>? route) {
     final name = route?.settings.name;
+    if (name == '/') return beast.rootScreenName;
+    if (name == 'OnlineAppShell' && beast.onlineAppShellScreen != null) {
+      return beast.onlineAppShellScreen!;
+    }
+    if (name == 'ProfileScreen' && beast.profileTabScreen != null) {
+      return beast.profileTabScreen!;
+    }
     return name == null || name.isEmpty
         ? route?.runtimeType.toString() ?? 'unknown'
         : name;
@@ -4213,7 +4565,7 @@ class BeastConfigV2 {
   final bool autoNetwork;
 
   const BeastConfigV2({
-    this.serverUrl = 'https://your-app.up.railway.app',
+    this.serverUrl = '',
     this.requestTimeout = const Duration(seconds: 6),
     this.flushInterval = const Duration(seconds: 12),
     this.sessionTimeout = const Duration(minutes: 30),
@@ -4936,6 +5288,24 @@ class CircuitBreaker {
 // ═══════════════════════════════════════════════════════════
 // 🚀 القسم 13: BeastUltimateV2 - المحرك الرئيسي
 // ═══════════════════════════════════════════════════════════
+//
+// PHASE 4 — DORMANT / DEPRECATED. Read this before using it:
+// * Nothing in the app instantiates BeastUltimateV2. The only
+//   references are the usage examples in a block comment at the end
+//   of this file (documentation only, not executable code).
+// * The live engine is BeastUltimate (Section 1). V2 is a second,
+//   parallel engine with its own brain, bandit, database file
+//   ('beast_ultimate.db'), and event tables. Wiring it in alongside
+//   BeastUltimate would double-learn every event and split the
+//   user's memory across two databases.
+// * It is kept (not deleted) because it is ~1300 lines of reference
+//   implementation (A/B tests, circuit breaker, cold-start handler).
+//   Do NOT call BeastUltimateV2() from app code. If V2 is ever
+//   revived, it must REPLACE BeastUltimate as the single engine,
+//   not run beside it.
+// * Its dispose() already flushed before closing (unlike the old
+//   BeastUltimate.dispose), and Phase 4 also gave it the same
+//   crash-handler save/restore and observer/route removal as V1.
 
 class BeastUltimateV2 {
   static final BeastUltimateV2 _instance = BeastUltimateV2._internal();
@@ -4982,6 +5352,13 @@ class BeastUltimateV2 {
   bool _syncing = false;
   bool _modelSyncing = false;
   bool _frameActive = false; // ✅ إصلاح Memory Leak
+
+  // Phase 4 (V2 is dormant, but kept consistent with V1): saved
+  // handlers / observer / gesture route, restored/removed in dispose().
+  FlutterErrorHandler? _previousFlutterErrorHandler;
+  ui.ErrorCallback? _previousPlatformErrorHandler;
+  _Lifecycle? _lifecycleObserver;
+  PointerRoute? _gestureRoute;
 
   DateTime? _lastFrame;
   int _frames = 0;
@@ -5039,7 +5416,9 @@ class BeastUltimateV2 {
 
     if (_config.autoNetwork) await _initNetwork();
     if (_config.autoLifecycle) {
-      WidgetsBinding.instance.addObserver(_Lifecycle(this));
+      // Phase 4: keep the observer so dispose() can remove it.
+      _lifecycleObserver ??= _Lifecycle(this);
+      WidgetsBinding.instance.addObserver(_lifecycleObserver!);
     }
     if (_config.autoPerformance) _startFrames();
     if (_config.enableGestureTracking) _initGestureTracking();
@@ -5105,6 +5484,10 @@ class BeastUltimateV2 {
     await _writeEvent('screen_view', {'screen': next});
   }
 
+  // Phase 4: V2 is dormant, but its impression reward is fixed the
+  // same way as V1's — a bare impression is not evidence of liking,
+  // so it must not carry a positive reward (was 0.02). See V1's
+  // impression() for the full reasoning.
   Future<void> impression({
     required String itemId,
     List<String> tags = const [],
@@ -5117,7 +5500,7 @@ class BeastUltimateV2 {
       eventType: 'impression',
       timestamp: DateTime.now().millisecondsSinceEpoch,
       tags: tags,
-      reward: 0.02,
+      reward: 0.0,
       context: {'position': position, 'source': source},
     );
     brain.ingest(interaction);
@@ -5669,6 +6052,25 @@ class BeastUltimateV2 {
       await syncExperiences();
       await flush();
     }
+    // Phase 4: undo what init() registered (V2 already flushed first).
+    if (_lifecycleObserver != null) {
+      WidgetsBinding.instance.removeObserver(_lifecycleObserver!);
+      _lifecycleObserver = null;
+    }
+    if (_gestureRoute != null) {
+      GestureBinding.instance.pointerRouter
+          .removeGlobalRoute(_gestureRoute!);
+      _gestureRoute = null;
+    }
+    if (_previousFlutterErrorHandler != null) {
+      FlutterError.onError = _previousFlutterErrorHandler;
+      _previousFlutterErrorHandler = null;
+    }
+    if (_previousPlatformErrorHandler != null) {
+      ui.PlatformDispatcher.instance.onError =
+          _previousPlatformErrorHandler;
+      _previousPlatformErrorHandler = null;
+    }
     _flushTimer?.cancel();
     _modelTimer?.cancel();
     await _networkSub?.cancel();
@@ -5764,6 +6166,11 @@ class BeastUltimateV2 {
   }
 
   void _initCrashTracking() {
+    // Phase 4: save the previous handlers so dispose() can restore
+    // them (same fix as BeastUltimate).
+    _previousFlutterErrorHandler ??= FlutterError.onError;
+    _previousPlatformErrorHandler ??=
+        ui.PlatformDispatcher.instance.onError;
     FlutterError.onError = (details) {
       unawaited(_writeEvent('crash', {
         'exception': details.exceptionAsString(),
@@ -5771,20 +6178,28 @@ class BeastUltimateV2 {
         'context': details.context?.toString(),
         'breadcrumbs': _breadcrumbs.map((b) => b.toJson()).toList(),
       }, priority: 3));
-      FlutterError.presentError(details);
+      final previous = _previousFlutterErrorHandler;
+      if (previous != null) {
+        previous(details);
+      } else {
+        FlutterError.presentError(details);
+      }
     };
-    PlatformDispatcher.instance.onError = (error, stack) {
+    ui.PlatformDispatcher.instance.onError = (error, stack) {
       unawaited(_writeEvent('crash', {
         'error': error.toString(),
         'stack': stack.toString(),
         'breadcrumbs': _breadcrumbs.map((b) => b.toJson()).toList(),
       }, priority: 3));
+      final previous = _previousPlatformErrorHandler;
+      if (previous != null) return previous(error, stack);
       return true;
     };
   }
 
   void _initGestureTracking() {
-    GestureBinding.instance.pointerRouter.addGlobalRoute((event) {
+    // Phase 4: keep the route so dispose() can remove it.
+    _gestureRoute ??= (event) {
       if (!_allowed()) return;
       if (_config.privacy != BeastPrivacyV2.extensive) return;
       if (event is PointerDownEvent) {
@@ -5793,7 +6208,8 @@ class BeastUltimateV2 {
           'timestamp': event.timeStamp.inMicroseconds,
         }, priority: 0));
       }
-    });
+    };
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_gestureRoute!);
   }
 
   Future<void> _writeEvent(String type, Map<String, dynamic> data, {int priority = 1}) async {
@@ -6300,4 +6716,3 @@ instead:
     connectivity_plus: ^5.0.2
     flutter_local_notifications: ^16.3.0
 */
-

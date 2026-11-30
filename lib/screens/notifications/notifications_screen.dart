@@ -90,6 +90,7 @@ class _NotificationsScreenState
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'PackQuestionFlowScreen'),
         builder: (_) =>
             PackQuestionFlowScreen(
           publisher:
@@ -140,6 +141,7 @@ class _NotificationsScreenState
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'OnlineQuestionScreen'),
         builder: (_) =>
             OnlineQuestionScreen(
           question: question,
@@ -167,6 +169,7 @@ class _NotificationsScreenState
         Navigator.push(
           context,
           MaterialPageRoute(
+            settings: const RouteSettings(name: 'ProfileScreen'),
             builder: (_) =>
                 ProfileScreen(
               userId:

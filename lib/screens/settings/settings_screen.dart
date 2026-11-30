@@ -1,14 +1,15 @@
 import 'package:flutter/material.dart';
 
 import '../../core/auth/auth_session.dart';
-import '../../core/beast/beast.dart';
 import '../../core/beast/beast_tracker.dart';
 import '../../core/beast/beast_user_session.dart';
+import '../../core/beast/eternal/eternal_consent.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_radius.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../core/theme/app_text_styles.dart';
 import '../auth/account_switch_screen.dart';
+import '../beast/beast_control_screen.dart';
 import '../notifications/notifications_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -22,6 +23,7 @@ class SettingsScreen extends StatelessWidget {
     final shouldLogout =
         await showDialog<bool>(
       context: context,
+      routeSettings: const RouteSettings(name: 'LogoutConfirmDialog'),
       builder: (context) {
         return AlertDialog(
           title:
@@ -62,9 +64,10 @@ class SettingsScreen extends StatelessWidget {
     final userId =
         AuthSession.instance.currentUser.id;
 
-    BeastTracker.instance.loggedOut(userId);
+    await BeastTracker.instance.loggedOut(userId);
 
     AuthSession.instance.logout();
+    await BeastUserSession.instance.reconcile();
 
     if (!context.mounted) {
       return;
@@ -85,6 +88,7 @@ class SettingsScreen extends StatelessWidget {
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'AccountSwitchScreen'),
         builder: (_) =>
             const AccountSwitchScreen(),
       ),
@@ -301,6 +305,7 @@ class SettingsScreen extends StatelessWidget {
                 Navigator.push(
                   context,
                   MaterialPageRoute(
+                    settings: const RouteSettings(name: 'NotificationsScreen'),
                     builder: (_) =>
                         const NotificationsScreen(),
                   ),
@@ -331,6 +336,25 @@ class SettingsScreen extends StatelessWidget {
             ),
 
             const BeastPrivacyTile(),
+
+            _settingTile(
+              icon: Icons.tune_rounded,
+              title: 'إدارة بيانات Beast',
+              subtitle: 'الموافقة، الإيقاف، التصدير والحذف',
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    settings: const RouteSettings(
+                      name: 'BeastControlScreen',
+                    ),
+                    builder: (_) => BeastControlScreen(
+                      userId: AuthSession.instance.currentUser.id,
+                    ),
+                  ),
+                );
+              },
+            ),
 
             const SizedBox(
               height: AppSpacing.x24,
@@ -368,8 +392,7 @@ class SettingsScreen extends StatelessWidget {
 
 /// 🐺 بطاقة التحكم بخصوصية الوحش (التوصيات والتعلم).
 ///
-/// تعرض حالة الموافقة الحالية وتسمح للمستخدم
-/// بالمنح أو الرفض (مع مسح بيانات السلوك المحلية).
+/// تعرض حالة الموافقة الحالية وتسمح بتفعيل التوصيات أو إيقاف النطاقات الفعالة.
 class BeastPrivacyTile extends StatefulWidget {
   const BeastPrivacyTile({super.key});
 
@@ -402,24 +425,30 @@ class _BeastPrivacyTileState
 
   @override
   Widget build(BuildContext context) {
-    final beast = _session.beast;
+    final consent = BeastConsentService.instance;
+    final trackingAllowed = consent.allowsTracking;
+    final recommendationsAllowed =
+        consent.allows(ConsentScope.smartRecommendations);
+    final trackingPaused = TrackingPauseService.instance.isPaused;
 
     final String statusText;
     final Color statusColor;
 
-    switch (beast.consent) {
-      case BeastConsent.granted:
-        statusText =
-            'التخصيص مفعّل — الوحش يتعلم من نشاطك';
-        statusColor = AppColors.success;
-      case BeastConsent.denied:
-        statusText =
-            'التخصيص متوقف — لا يتم جمع أي سلوك';
-        statusColor = AppColors.error;
-      case BeastConsent.notDetermined:
-        statusText =
-            'لم تقرر بعد — التخصيص متوقف حاليًا';
-        statusColor = AppColors.textSecondary;
+    if (trackingPaused) {
+      statusText = 'التتبع متوقف مؤقتًا';
+      statusColor = AppColors.textSecondary;
+    } else if (recommendationsAllowed) {
+      statusText = 'التوصيات الذكية مفعّلة — التعلم محلي';
+      statusColor = AppColors.success;
+    } else if (trackingAllowed) {
+      statusText = 'قياس تحسين التجربة فقط — التخصيص متوقف';
+      statusColor = AppColors.textSecondary;
+    } else if (consent.hasConsented) {
+      statusText = 'جمع السلوك متوقف';
+      statusColor = AppColors.error;
+    } else {
+      statusText = 'لم توافق بعد — التتبع متوقف';
+      statusColor = AppColors.textSecondary;
     }
 
     return Container(
@@ -478,7 +507,7 @@ class _BeastPrivacyTileState
                 child: OutlinedButton(
                   onPressed: () =>
                       _session.denyConsent(),
-                  child: const Text('إيقاف'),
+                  child: const Text('إيقاف الكل'),
                 ),
               ),
               const SizedBox(

@@ -1,19 +1,37 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'core/auth/auth_session.dart';
 import 'core/beast/beast_tracker.dart';
+import 'core/beast/eternal/device_capture.dart';
+import 'core/beast/eternal/eternal.dart';
 import 'core/beast/beast_user_session.dart';
 import 'core/theme/app_theme.dart';
 import 'core/theme/theme_controller.dart';
 import 'screens/auth/account_switch_screen.dart';
+import 'screens/beast/beast_consent_gate.dart';
 import 'screens/home_screen.dart';
+import 'widgets/beast_interaction_listener.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  BeastUserSession.instance.attach();
+  // Loads only saved policy before the UI. Tracking storage/learning starts
+  // inside boot only when a prior explicit consent permits it.
+  await EternalBeast.instance.boot(
+    userId: AuthSession.instance.isAuthenticated
+      ? AuthSession.instance.currentUser.id
+      : null,
+  );
 
   await ThemeController.instance.load();
+  await BeastUserSession.instance.attach();
+
+  // Phase 2: minimal device capture (OS / screen / locale / tz / network
+  // only, in-memory, consent-gated inside the helper). Fire-and-forget so
+  // it can never delay launch.
+  unawaited(captureDeviceIfConsented());
 
   runApp(const WheelApp());
 }
@@ -57,8 +75,16 @@ class _WheelAppState extends State<WheelApp> {
 
       themeMode: _themeController.themeMode,
 
-      // 🐺 تتبع تلقائي لكل تنقل بين الشاشات.
-      navigatorObservers: [BeastTracker.instance.navigatorObserver],
+      navigatorObservers: [
+        BeastTracker.instance.navigatorObserver,
+        EternalTracker.instance.navigatorObserver,
+      ],
+
+      builder: (context, child) => BeastConsentGate(
+        child: BeastInteractionListener(
+          child: child ?? const SizedBox.shrink(),
+        ),
+      ),
 
       home: const AuthGate(),
     );
@@ -71,12 +97,26 @@ class AuthGate extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: AuthSession.instance,
+      animation: Listenable.merge(<Listenable>[
+        AuthSession.instance,
+        BeastUserSession.instance,
+      ]),
       builder: (context, _) {
+        final session = BeastUserSession.instance;
         if (AuthSession.instance.isAuthenticated) {
+          final userId = AuthSession.instance.currentUser.id;
+          if (session.boundUserId == userId &&
+              session.beast.userId == userId) {
+            BeastTracker.instance.screenViewed('HomeScreen');
+            EternalTracker.instance.screenViewed('HomeScreen');
+          }
           return const HomeScreen();
         }
 
+        if (session.boundUserId == null) {
+          BeastTracker.instance.screenViewed('AccountSwitchScreen');
+          EternalTracker.instance.screenViewed('AccountSwitchScreen');
+        }
         return const AccountSwitchScreen();
       },
     );

@@ -1,63 +1,34 @@
 workflows:
   build-android:
     name: Build Android APK
-
     environment:
       flutter: 3.24.0
-
     scripts:
       - name: Clean Flutter
         script: |
           flutter clean
-
       - name: Get dependencies
         script: |
           flutter pub get
-
-      - name: Create clean Android project
+      - name: Verify checked-in Android project
         script: |
-          rm -rf /tmp/wheel_android
-
-          flutter create \
-            --platforms=android \
-            --project-name wheel_app \
-            --org com.example \
-            /tmp/wheel_android
-
-          rm -rf android
-          cp -R /tmp/wheel_android/android ./android
-
-      - name: Add Android permissions
-        script: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("android/app/src/main/AndroidManifest.xml")
-          text = path.read_text(encoding="utf-8")
-
-          permissions = """
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.VIBRATE" />
-          """
-
-          marker = '<application'
-          if "android.permission.INTERNET" not in text:
-              text = text.replace(marker, permissions + "\n    " + marker, 1)
-
-          path.write_text(text, encoding="utf-8")
-          PY
-
-      - name: Verify Android project
-        script: |
+          set -e
+          test -f android/settings.gradle
+          test -f android/build.gradle
+          test -f android/app/build.gradle
+          test -f android/gradlew
+          test -x android/gradlew
+          test -f android/gradle/wrapper/gradle-wrapper.jar
+          test -f android/gradle/wrapper/gradle-wrapper.properties
+          test -f android/app/src/main/res/values/styles.xml
+          test -f android/app/src/main/res/values/colors.xml
+          test -f android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
           echo "===== MAIN DART ====="
           head -40 lib/main.dart
-
           echo "===== MANIFEST ====="
           cat android/app/src/main/AndroidManifest.xml
-
           echo "===== EMBEDDING ====="
-          grep -n "flutterEmbedding" android/app/src/main/AndroidManifest.xml || true
-
+          grep -n "flutterEmbedding" android/app/src/main/AndroidManifest.xml
           echo "===== V1 CHECK ====="
           if grep -R -n \
             -e "io.flutter.app.FlutterApplication" \
@@ -67,17 +38,10 @@ workflows:
             echo "ERROR: Android V1 embedding detected"
             exit 1
           fi
-
           echo "===== RESOURCE FILES ====="
           find android/app/src/main/res -type f | sort
-
-      - name: Get dependencies again
-        script: |
-          flutter pub get
-
       - name: Build APK
         script: |
           flutter build apk --release
-
     artifacts:
       - build/app/outputs/flutter-apk/app-release.apk

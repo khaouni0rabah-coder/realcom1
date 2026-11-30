@@ -21,6 +21,7 @@ class SocialUserName extends StatelessWidget {
         Navigator.push(
           context,
           MaterialPageRoute(
+            settings: const RouteSettings(name: 'ProfileScreen'),
             builder: (_) => ProfileScreen(
               userId: userId,
             ),

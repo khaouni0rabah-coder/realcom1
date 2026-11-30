@@ -6,24 +6,19 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import 'beast.dart';
+import 'eternal/eternal_consent.dart';
+import 'eternal/eternal_events.dart';
+import 'eternal/eternal_tracker.dart';
 
-/// الواجهة الموحدة والآمنة لتتبع كل شيء في التطبيق.
+/// بوابة آمنة للأحداث التي تستدعيها الشاشات صراحةً.
 ///
-/// 🐺 القاعدة الذهبية: التتبع يجب ألّا يكسر التطبيق أبدًا.
+/// لا تعني هذه الواجهة أن كل زر أو وظيفة في التطبيق موصولة تلقائيًا.
+/// مراقب التنقل يسجل تغييرات المسارات، بينما مستمع الإيماءات العام
+/// يلتقط إيماءة عامة من دون معرفة عنصر الواجهة المستهدف. يجب توصيل كل حدث
+/// دلالي (مثل فتح محتوى أو حفظه أو البحث) من موضعه في الواجهة.
 ///
-/// - كل دوال هذا الصنف متزامنة الشكل (void) ولا ترمي استثناءات.
-/// - كل حدث يُرسل في الخلفية (fire-and-forget) مع ابتلاع الأخطاء.
-/// - إذا كان Beast غير جاهز أو بلا موافقة: يُتجاهل الحدث بهدوء.
-/// - الشاشات لا تتحدث مع BeastUltimate مباشرة؛ تتحدث مع هذا الصنف فقط.
-///
-/// يغطي:
-/// - الشاشات (يدويًا أو تلقائيًا عبر [navigatorObserver]).
-/// - النقرات على الأزرار.
-/// - ظهور المحتوى / فتحه / مدة بقائه / تخطيه.
-/// - التفاعلات: إعجاب، حفظ، مشاركة، غير مهتم.
-/// - التصويت، التعليقات، الردود.
-/// - المتابعة، البحث، فتح الإشعارات.
-/// - تسجيل الدخول / الخروج / تبديل الحساب.
+/// تُرسل الأعمال في الخلفية مع ابتلاع الأخطاء، وتُرفض عند غياب الجاهزية أو
+/// الموافقة المناسبة. راجع call sites في الشاشات للتحقق من التغطية الفعلية.
 class BeastTracker {
   BeastTracker._();
 
@@ -37,8 +32,7 @@ class BeastTracker {
 
   /// هل الوحش مستعد لاستقبال الأحداث الآن؟
   bool get isActive =>
-      _beast.ready &&
-      _beast.consent == BeastConsent.granted;
+      _beast.ready && _beast.analyticsEnabled;
 
   /// منفذ تنفيذ آمن لأي حدث.
   ///
@@ -70,6 +64,38 @@ class BeastTracker {
     }
   }
 
+  void _mirror(
+    EternalEventType type,
+    Map<String, dynamic> payload, {
+    String subtype = '',
+    int priority = 1,
+  }) {
+    unawaited(_mirrorAsync(
+      type,
+      payload,
+      subtype: subtype,
+      priority: priority,
+    ));
+  }
+
+  Future<void> _mirrorAsync(
+    EternalEventType type,
+    Map<String, dynamic> payload, {
+    String subtype = '',
+    int priority = 1,
+  }) async {
+    try {
+      await EternalTracker.instance.recordSemanticEvent(
+        type: type,
+        payload: payload,
+        subtype: subtype,
+        priority: priority,
+      );
+    } catch (error) {
+      debugPrint('BeastTracker Eternal mirror failed: $error');
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // الشاشات
   // ---------------------------------------------------------------------------
@@ -77,6 +103,7 @@ class BeastTracker {
   /// شاشة ظهرت للمستخدم (يُستدعى تلقائيًا عبر navigatorObserver،
   /// ويمكن استدعاؤه يدويًا للشاشات داخل Tabs أو BottomSheets).
   void screenViewed(String screenName) {
+    _beast.rememberTrackedScreen(screenName);
     _track(
       'screenViewed',
       (beast) => beast.screen(screenName),
@@ -110,6 +137,14 @@ class BeastTracker {
     int position = 0,
     String source = 'unknown',
   }) {
+    _mirror(EternalEventType.impression, <String, dynamic>{
+      'item_id': itemId,
+      'tags': tags,
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+      'position': position,
+      'source': source,
+    });
     _track(
       'impression',
       (beast) => beast.impression(
@@ -131,6 +166,14 @@ class BeastTracker {
     int position = 0,
     String source = 'unknown',
   }) {
+    _mirror(EternalEventType.open, <String, dynamic>{
+      'item_id': itemId,
+      'tags': tags,
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+      'position': position,
+      'source': source,
+    });
     _track(
       'opened',
       (beast) => beast.openContent(
@@ -156,6 +199,14 @@ class BeastTracker {
       return;
     }
 
+    _mirror(EternalEventType.dwell, <String, dynamic>{
+      'item_id': itemId,
+      'dwell_ms': durationMs,
+      'tags': tags,
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+    });
+
     _track(
       'duration',
       (beast) => beast.duration(
@@ -173,6 +224,10 @@ class BeastTracker {
     required String itemId,
     List<String> tags = const <String>[],
   }) {
+    _mirror(EternalEventType.close, <String, dynamic>{
+      'item_id': itemId,
+      'tags': tags,
+    }, subtype: 'swiped_away');
     _track(
       'swipedAway',
       (beast) => beast.skip(itemId, tags: tags),
@@ -180,6 +235,9 @@ class BeastTracker {
   }
 
   void hidden({required String itemId, String? reason}) {
+    _mirror(EternalEventType.close, <String, dynamic>{
+      'item_id': itemId,
+    }, subtype: 'hidden');
     _track(
       'hidden',
       (beast) => beast.hide(itemId, reason: reason),
@@ -197,6 +255,20 @@ class BeastTracker {
     String? category,
     String? creatorId,
   }) {
+    final type = switch (reaction) {
+      'like' => EternalEventType.like,
+      'unlike' => EternalEventType.unlike,
+      'save' => EternalEventType.save,
+      'share' => EternalEventType.share,
+      _ => EternalEventType.businessEvent,
+    };
+    _mirror(type, <String, dynamic>{
+      'item_id': itemId,
+      'reaction': reaction,
+      if (tags != null) 'tags': tags,
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+    }, subtype: reaction, priority: 2);
     _track(
       'reaction:$reaction',
       (beast) => beast.reaction(
@@ -294,6 +366,13 @@ class BeastTracker {
     String? category,
     String? creatorId,
   }) {
+    _mirror(EternalEventType.businessEvent, <String, dynamic>{
+      'item_id': itemId,
+      'action': 'vote',
+      if (option != null) 'option_id': option,
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+    }, subtype: 'vote', priority: 2);
     _track(
       'voted',
       (beast) => beast.vote(
@@ -311,6 +390,12 @@ class BeastTracker {
     String? category,
     String? creatorId,
   }) {
+    _mirror(EternalEventType.businessEvent, <String, dynamic>{
+      'item_id': itemId,
+      'action': 'comment',
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+    }, subtype: 'comment', priority: 2);
     _track(
       'commented',
       (beast) => beast.comment(
@@ -328,6 +413,13 @@ class BeastTracker {
     String? creatorId,
     String? parentCommentId,
   }) {
+    _mirror(EternalEventType.businessEvent, <String, dynamic>{
+      'item_id': itemId,
+      'action': 'reply',
+      'has_parent': parentCommentId != null,
+      if (category != null) 'category': category,
+      if (creatorId != null) 'creator_id': creatorId,
+    }, subtype: 'reply', priority: 2);
     _track(
       'replied',
       (beast) => beast.reply(
@@ -344,6 +436,10 @@ class BeastTracker {
   // ---------------------------------------------------------------------------
 
   void followed({required String userId, String? category}) {
+    _mirror(EternalEventType.businessEvent, <String, dynamic>{
+      'action': 'follow',
+      if (category != null) 'category': category,
+    }, subtype: 'follow', priority: 2);
     _track(
       'followed',
       (beast) => beast.follow(userId, category: category),
@@ -351,6 +447,9 @@ class BeastTracker {
   }
 
   void unfollowed({required String userId}) {
+    _mirror(EternalEventType.businessEvent, const <String, dynamic>{
+      'action': 'unfollow',
+    }, subtype: 'unfollow', priority: 2);
     _track(
       'unfollowed',
       (beast) => beast.button(
@@ -367,6 +466,12 @@ class BeastTracker {
       return;
     }
 
+    _mirror(EternalEventType.businessEvent, <String, dynamic>{
+      'action': 'search',
+      'query_length': trimmed.length,
+      'result_count': resultCount,
+    }, subtype: 'search');
+
     _track(
       'searched',
       (beast) => beast.search(trimmed, resultCount: resultCount),
@@ -374,6 +479,9 @@ class BeastTracker {
   }
 
   void notificationOpened(String notificationId) {
+    if (!BeastConsentService.instance.allowsExperienceTracking) return;
+    _mirror(EternalEventType.notificationOpened, const <String, dynamic>{},
+        subtype: 'notification_open');
     _track(
       'notificationOpened',
       (beast) => beast.notificationOpened(notificationId),
@@ -387,6 +495,9 @@ class BeastTracker {
   /// دخول مستخدم — يرسل حدثًا دلاليًا، بينما ربط الهوية نفسه
   /// مسؤولية BeastUserSession.
   void loggedIn(String userId) {
+    _mirror(EternalEventType.businessEvent, const <String, dynamic>{
+      'action': 'login',
+    }, subtype: 'login');
     _track(
       'loggedIn',
       (beast) => beast.button(
@@ -396,20 +507,28 @@ class BeastTracker {
     );
   }
 
-  void loggedOut(String userId) {
-    _track(
-      'loggedOut',
-      (beast) => beast.button(
+  Future<void> loggedOut(String userId) async {
+    await _mirrorAsync(EternalEventType.businessEvent, const <String, dynamic>{
+      'action': 'logout',
+    }, subtype: 'logout');
+    if (!_beast.ready) return;
+    try {
+      await _beast.button(
         'auth_logout',
         extra: <String, dynamic>{'user_id': userId},
-      ),
-    );
+      );
+    } catch (error) {
+      debugPrint('BeastTracker.loggedOut failed: $error');
+    }
   }
 
   void accountSwitched({
     required String fromUserId,
     required String toUserId,
   }) {
+    _mirror(EternalEventType.businessEvent, const <String, dynamic>{
+      'action': 'account_switch',
+    }, subtype: 'account_switch');
     _track(
       'accountSwitched',
       (beast) => beast.button(

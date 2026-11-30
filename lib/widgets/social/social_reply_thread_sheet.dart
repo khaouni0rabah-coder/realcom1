@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/social/comment_like_store.dart';
 import '../../core/social/comment_store.dart';
+import '../../core/beast/eternal/field_tracking.dart';
 import '../../core/social/question_social_service.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_text_styles.dart';
@@ -24,6 +25,7 @@ class SocialReplyThreadSheet extends StatefulWidget {
   }) {
     return showModalBottomSheet(
       context: context,
+      routeSettings: const RouteSettings(name: 'SocialReplyThreadSheet'),
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black.withOpacity(0.55),
@@ -213,7 +215,8 @@ class _SocialReplyThreadSheetState
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
                       Expanded(
-                        child: TextField(
+                        child: TrackedTextField(
+                          fieldId: 'reply_text',
                           controller: _controller,
                           maxLength: 500,
                           textInputAction: TextInputAction.send,

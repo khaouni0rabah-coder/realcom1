@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/auth/auth_session.dart';
+import '../../core/beast/eternal/field_tracking.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_radius.dart';
 import '../../core/theme/app_text_styles.dart';
@@ -145,7 +146,8 @@ class _EditProfileScreenState
                       ),
                       child: Column(
                         children: [
-                          TextFormField(
+                          TrackedTextFormField(
+                            fieldId: 'profile_name',
                             controller:
                                 _nameController,
                             textInputAction:
@@ -175,7 +177,8 @@ class _EditProfileScreenState
                             height: AppSpacing.x16,
                           ),
 
-                          TextFormField(
+                          TrackedTextFormField(
+                            fieldId: 'profile_username',
                             controller:
                                 _usernameController,
                             textInputAction:
@@ -217,7 +220,8 @@ class _EditProfileScreenState
                             height: AppSpacing.x16,
                           ),
 
-                          TextFormField(
+                          TrackedTextFormField(
+                            fieldId: 'profile_bio',
                             controller:
                                 _bioController,
                             minLines: 3,

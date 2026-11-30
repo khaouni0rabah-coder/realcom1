@@ -207,6 +207,7 @@ class _LocalWheelScreenState extends State<LocalWheelScreen>
     await Navigator.push(
       context,
       MaterialPageRoute(
+        settings: const RouteSettings(name: 'LocalQuestionScreen'),
         builder: (_) => LocalQuestionScreen(
           question: selectedQuestion,
         ),
@@ -223,6 +224,7 @@ class _LocalWheelScreenState extends State<LocalWheelScreen>
   void _showRoundCompleteDialog() {
     showDialog<void>(
       context: context,
+      routeSettings: const RouteSettings(name: 'LocalRoundCompleteDialog'),
       builder: (context) {
         return AlertDialog(
           backgroundColor: AppColors.surface,
